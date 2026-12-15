@@ -228,6 +228,17 @@ static bool isSeparatePathFlag(StringRef Arg) {
 }
 
 /// Exact-token flags consuming the NEXT token as a non-path value.
+/// True for `NAME_API=` / `NAME_NON_ATTRIBUTED_API=` define values with an
+/// empty replacement — module export macros that UBT supplies via the
+/// force-included SharedDefinitions headers, never on the command line.
+static bool isRedundantApiDefine(StringRef Def) {
+  size_t Eq = Def.find('=');
+  if (Eq == StringRef::npos || Eq + 1 != Def.size())
+    return false;
+  StringRef Name = Def.take_front(Eq);
+  return Name.size() > 4 && Name.ends_with("_API");
+}
+
 static bool isSeparateValueFlag(StringRef Arg) {
   static const char * const Flags[] = {
       "-target", "-x",   "-Xclang", "-Xassembler", "-Xlinker", "-u",
@@ -920,9 +931,21 @@ struct UeCompilationDatabase::Impl {
           if ((isSeparatePathFlag(A) || isSeparateValueFlag(A)) &&
               I + 1 < Cmd.CommandLine.size() &&
               Cmd.CommandLine[I + 1] != Cmd.Filename) {
+            // Drop redundant `-D <NAME>_API=` pairs: UBT does not pass
+            // module API macros on the compile line — the force-included
+            // SharedDefinitions.*.h chain defines them properly. The
+            // managed CDB carries ~4500 empty `XXX_API=` defines that only
+            // collide with those headers (macro-redefined warnings).
+            if (A == "-D" && isRedundantApiDefine(Cmd.CommandLine[I + 1])) {
+              ++I;
+              continue;
+            }
             AddPair(A, Cmd.CommandLine[++I]);
             continue;
           }
+          if (A.rfind("-D", 0) == 0 && A.size() > 3 &&
+              isRedundantApiDefine(A.substr(2)))
+            continue;
           Add(A);
         }
         Cmd.CommandLine = std::move(Merged);
