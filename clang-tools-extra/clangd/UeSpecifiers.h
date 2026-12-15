@@ -27,6 +27,7 @@ namespace clang {
 namespace clangd {
 
 struct CodeCompletion;
+struct Diag;
 
 /// Syntactic context of a position inside a UE specifier macro invocation.
 struct UeSpecifierContext {
@@ -63,6 +64,12 @@ ueSpecifierCompletions(const UeSpecifierContext &Ctx);
 /// UE specifier or meta specifier. Used by hover.
 std::optional<std::string>
 ueSpecifierDocumentation(llvm::StringRef Contents, Position Pos);
+
+/// Warnings for specifier names inside UE macro invocations that are not
+/// in the known specifier tables (likely typos). Purely text-based, so it
+/// works even when the AST cannot see inside the macro arguments.
+std::vector<Diag> ueSpecifierDiagnostics(llvm::StringRef Contents,
+                                        llvm::StringRef FileName);
 
 } // namespace clangd
 } // namespace clang

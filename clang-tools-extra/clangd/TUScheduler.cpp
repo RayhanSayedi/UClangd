@@ -64,6 +64,7 @@
 #include "support/ThreadCrashReporter.h"
 #include "support/Threading.h"
 #include "support/Trace.h"
+#include "UeSpecifiers.h"
 #include "clang/Basic/Stack.h"
 #include "clang/Frontend/CompilerInvocation.h"
 #include "clang/Tooling/CompilationDatabase.h"
@@ -1245,6 +1246,13 @@ void ASTWorker::generateDiagnostics(
       Status.Details.BuildFailed = !NewAST;
     });
     AST = NewAST ? std::make_unique<ParsedAST>(std::move(*NewAST)) : nullptr;
+    if (AST) {
+      // E10: UE specifier checks are text-based and independent of the
+      // clang parse — append them to the fresh AST's diagnostics.
+      auto SpecDiags = ueSpecifierDiagnostics(Inputs.Contents, FileName);
+      if (!SpecDiags.empty())
+        (*AST)->appendDiagnostics(std::move(SpecDiags));
+    }
   } else {
     log("Skipping rebuild of the AST for {0}, inputs are the same.", FileName);
     Status.update([](TUStatus &Status) {
@@ -1270,6 +1278,10 @@ void ASTWorker::generateDiagnostics(
     // command line if there were any.
     // FIXME: we might have got more errors while trying to build the
     // AST, surface them too.
+    auto SpecDiags = ueSpecifierDiagnostics(Inputs.Contents, FileName);
+    CIDiags.insert(CIDiags.end(),
+                   std::make_move_iterator(SpecDiags.begin()),
+                   std::make_move_iterator(SpecDiags.end()));
     Callbacks.onFailedAST(FileName, Inputs.Version, CIDiags, RunPublish);
   }
 

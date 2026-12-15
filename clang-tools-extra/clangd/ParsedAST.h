@@ -93,6 +93,12 @@ public:
 
   llvm::ArrayRef<Diag> getDiagnostics() const;
 
+  /// Appends extra diagnostics computed outside the clang parse (e.g. UE
+  /// specifier checks). Must be called before the AST is published.
+  void appendDiagnostics(std::vector<Diag> Extra) {
+    Diags.insert(Diags.end(), Extra.begin(), Extra.end());
+  }
+
   /// Returns the estimated size of the AST and the accessory structures, in
   /// bytes. Does not include the size of the preamble.
   std::size_t getUsedBytes() const;

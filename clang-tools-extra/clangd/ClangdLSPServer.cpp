@@ -705,6 +705,7 @@ void ClangdLSPServer::onInitialize(const InitializeParams &Params,
                                          "ue-compile-flags",
                                          "ue-generated-stubs",
                                          "ue-specifiers",
+                                         "ue-specifier-diagnostics",
                                          "ue-file-invalidation"}},
                                 });
 

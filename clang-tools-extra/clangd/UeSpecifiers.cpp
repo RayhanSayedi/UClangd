@@ -8,6 +8,7 @@
 
 #include "UeSpecifiers.h"
 #include "CodeComplete.h"
+#include "Diagnostics.h"
 #include "SourceCode.h"
 #include "support/Markup.h"
 #include "llvm/ADT/StringExtras.h"
@@ -116,6 +117,12 @@ static constexpr SpecEntry kUPropertyTail[] = {
     {"ReplicatedUsing",
      "Replication uses a notification callback instead of raw value sync.",
      true},
+    {"RepNotify",
+     "Replication calls the OnRep_<Name> callback on clients.", false},
+    {"Config",
+     "Property value is stored in the class config hierarchy.", false},
+    {"GlobalConfig",
+     "Property value is stored in the global (engine) config.", false},
     {"BlueprintSetter",
      "Blueprint write access goes through the named setter function.", true},
     {"BlueprintGetter",
@@ -154,6 +161,13 @@ static constexpr SpecEntry kUClass[] = {
      "Tooltip description shown in the editor.", true},
     {"DisableEditOnInstance",
      "Disables editing of this class's properties on instances.", false},
+    {"EditInlineNew",
+     "Allows instances of this class to be edited inline (details panel).",
+     false},
+    {"CollapseCategories",
+     "Property categories start collapsed in the editor.", false},
+    {"DontCollapseCategories",
+     "Property categories start expanded in the editor.", false},
     {"DisplayName",
      "Human-readable display name in the editor.", true},
     {"HideCategories",
@@ -411,6 +425,9 @@ const std::vector<SpecEntry> &uStructTable() {
       Out.push_back(E);
     for (const SpecEntry &E : kUStruct)
       Out.push_back(E);
+    Out.push_back({"NotBlueprintType",
+                   "Struct cannot be used as a Blueprint variable type.",
+                   false});
     Out.push_back({"Category", "Editor details-panel category.", true});
     Out.push_back({"DisplayName", "Human-readable display name.", true});
     Out.push_back(
@@ -826,6 +843,101 @@ ueSpecifierDocumentation(llvm::StringRef Contents, Position Pos) {
       if (Tok == V)
         return std::string(D);
   return std::nullopt;
+}
+
+namespace {
+
+/// A top-level specifier-name token inside a macro invocation.
+struct SpecName {
+  llvm::StringRef Name; // into the masked source
+  size_t Begin = 0;     // byte offset in the (unmasked) contents
+  size_t End = 0;
+};
+
+/// Leading identifier of each top-level comma-separated segment inside
+/// Span's argument list. `meta=(...)` groups are single segments whose
+/// name is `meta` (their inner keys are not validated — meta is
+/// extensible and plugin-defined).
+std::vector<SpecName> topLevelSpecNames(llvm::StringRef Masked,
+                                        const MacroSpan &Span) {
+  std::vector<SpecName> Out;
+  size_t End = std::min(Span.CloseParen, Masked.size());
+  int Depth = 0;
+  size_t Seg = Span.OpenParen + 1;
+  auto Flush = [&](size_t B, size_t E) {
+    size_t I = B;
+    while (I < E && isspace(Masked[I]))
+      ++I;
+    if (I >= E || !(isalpha(Masked[I]) || Masked[I] == '_'))
+      return;
+    size_t J = I + 1;
+    while (J < E && (isalnum(Masked[J]) || Masked[J] == '_'))
+      ++J;
+    Out.push_back({Masked.substr(I, J - I), I, J});
+  };
+  for (size_t I = Span.OpenParen + 1; I < End; ++I) {
+    char C = Masked[I];
+    if (C == '(') {
+      ++Depth;
+    } else if (C == ')') {
+      if (Depth == 0) {
+        Flush(Seg, I);
+        return Out;
+      }
+      --Depth;
+    } else if (C == ',' && Depth == 0) {
+      Flush(Seg, I);
+      Seg = I + 1;
+    }
+  }
+  Flush(Seg, End);
+  return Out;
+}
+
+const SpecEntry *findSpecEntry(llvm::StringRef Macro, llvm::StringRef Name) {
+  for (const SpecEntry &E : specTableFor(Macro, false))
+    if (Name == E.Name)
+      return &E;
+  return nullptr;
+}
+
+} // namespace
+
+std::vector<Diag>
+ueSpecifierDiagnostics(llvm::StringRef Contents, llvm::StringRef FileName) {
+  std::vector<Diag> Out;
+  std::string Masked = maskNonCode(Contents);
+  for (const MacroSpan &Span : findSpecifierMacros(Masked)) {
+    for (const SpecName &SN : topLevelSpecNames(Masked, Span)) {
+      if (findSpecEntry(Span.Name, SN.Name))
+        continue;
+      Diag D;
+      D.Source = Diag::Clangd;
+      D.Severity = DiagnosticsEngine::Warning;
+      D.InsideMainFile = true;
+      D.File = FileName.str();
+      D.AbsFile = FileName.str();
+      D.Message = std::string("unknown UE specifier '") + SN.Name.str() +
+                  "' in " + Span.Name.str() + "()";
+      D.Range = {offsetToPosition(Contents, SN.Begin),
+                 offsetToPosition(Contents, SN.End)};
+      // UE specifiers are case-sensitive; the most common typo is wrong
+      // casing, so offer a fix-it when the name matches ignoring case.
+      std::string Low = SN.Name.lower();
+      for (const SpecEntry &Cand : specTableFor(Span.Name, false)) {
+        if (llvm::StringRef(Cand.Name).lower() == Low &&
+            SN.Name != Cand.Name) {
+          Fix F;
+          F.Message = std::string("replace with '") + Cand.Name + "'";
+          F.Edits.push_back(TextEdit{D.Range, Cand.Name});
+          D.Fixes.push_back(std::move(F));
+          break;
+        }
+      }
+      Out.push_back(std::move(D));
+    }
+  }
+  return Out;
 }
 
 } // namespace clangd
