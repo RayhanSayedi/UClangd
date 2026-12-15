@@ -48,6 +48,9 @@ struct UeSpecifierContext {
   /// the whole word.
   size_t TokenBegin = 0;
   size_t TokenEnd = 0;
+  /// LSP range form of [TokenBegin, TokenEnd); stamped onto every
+  /// CodeCompletion so its textEdit targets the token, not 0,0.
+  std::optional<Range> TokenRange;
 };
 
 /// If Pos lies inside the argument list of a UE specifier macro

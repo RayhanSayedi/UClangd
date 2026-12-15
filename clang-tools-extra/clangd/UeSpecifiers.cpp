@@ -1055,19 +1055,26 @@ detectUeSpecifierContext(llvm::StringRef Contents, Position Pos) {
   }
   if (!Best)
     return std::nullopt;
-  return analyzeArgs(Masked, *Best, *Offset);
+  auto Ctx = analyzeArgs(Masked, *Best, *Offset);
+  Ctx.TokenRange = Range{offsetToPosition(Contents, Ctx.TokenBegin),
+                         offsetToPosition(Contents, Ctx.TokenEnd)};
+  return Ctx;
 }
 
 namespace {
 
 CodeCompletion makeCompletion(llvm::StringRef Name, llvm::StringRef Doc,
                               CompletionItemKind Kind,
-                              llvm::StringRef SnippetSuffix = "") {
+                              llvm::StringRef SnippetSuffix = "",
+                              std::optional<Range> TokenRange =
+                                  std::nullopt) {
   CodeCompletion Item;
   Item.Name = Name.str();
   Item.FilterText = Name.str();
   Item.Kind = Kind;
   Item.SnippetSuffix = SnippetSuffix.str();
+  if (TokenRange)
+    Item.CompletionTokenRange = *TokenRange;
   if (!Doc.empty()) {
     markup::Document D;
     D.addParagraph().appendText(Doc);
@@ -1102,7 +1109,8 @@ ueSpecifierCompletions(const UeSpecifierContext &Ctx) {
   if (Ctx.InMeta) {
     for (const SpecEntry &E : kMeta)
       Out.push_back(makeCompletion(E.Name, E.Doc,
-                                   CompletionItemKind::Property));
+                                   CompletionItemKind::Property, "",
+                                   Ctx.TokenRange));
     return Out;
   }
 
@@ -1110,7 +1118,8 @@ ueSpecifierCompletions(const UeSpecifierContext &Ctx) {
     // Value position: offer known values for keys we understand.
     if (specNameEq(Ctx.ValueKey, "config")) {
       for (const auto &[V, D] : configValues())
-        Out.push_back(makeCompletion(V, D, CompletionItemKind::Value));
+        Out.push_back(makeCompletion(V, D, CompletionItemKind::Value, "",
+                                     Ctx.TokenRange));
       return Out;
     }
     return {}; // unknown value domain → let caller fall back
@@ -1119,7 +1128,7 @@ ueSpecifierCompletions(const UeSpecifierContext &Ctx) {
   for (const UhtSpec &S : specsForMacro(Ctx.Macro)) {
     Out.push_back(makeCompletion(S.Name, S.Doc,
                                  CompletionItemKind::Property,
-                                 snippetForKind(S.Kind)));
+                                 snippetForKind(S.Kind), Ctx.TokenRange));
   }
   return Out;
 }
