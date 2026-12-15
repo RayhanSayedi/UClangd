@@ -38,28 +38,6 @@ using llvm::sys::path::remove_dots;
 // UE detection
 // ---------------------------------------------------------------------------
 
-/// True when the command looks like Epic's minimal "-vscode" flavor:
-/// it force-includes headers living under an Intermediate/Build tree
-/// (Definitions.<Project>.h / SharedPCH.*.h) yet carries no -std flag,
-/// meaning clangd would otherwise infer a wrong default.
-static bool isUeMinimalCommand(const std::vector<std::string> &Args) {
-  bool hasDashD = false;
-  bool hasUeInclude = false;
-  for (const std::string &A : Args) {
-    if (A.rfind("-D", 0) == 0)
-      hasDashD = true;
-    if (!hasUeInclude &&
-        (A.find("SharedPCH.") != StringRef::npos ||
-         (A.find("Definitions.") != StringRef::npos &&
-          A.find("/Intermediate/") != StringRef::npos)))
-      hasUeInclude = true;
-  }
-  // UE-minimal commands carry -I/-include only: no -D defines at all. The
-  // full UBT flavor always has -D flags (config defines), so this cleanly
-  // separates the two even when UConnect's managed DB appended -std.
-  return hasUeInclude && !hasDashD;
-}
-
 static bool isSourceFileName(StringRef Name) {
   StringRef Ext = llvm::sys::path::extension(Name);
   return Ext == ".c" || Ext == ".cc" || Ext == ".cpp" || Ext == ".cxx" ||
@@ -90,6 +68,34 @@ static std::string findEngineRoot(StringRef Path) {
 /// relative paths inside .o.rsp files resolve against it.
 static std::string engineSourceDir(StringRef EngineRoot) {
   return EngineRoot.empty() ? "" : (EngineRoot + "/Source").str();
+}
+
+/// True when the command is UE-derived but lacks the full-UBT toolchain.
+/// UE compdb flavors seen in the wild:
+///  - "-vscode" minimal: @rsp (-I only) + -include SharedPCH/Definitions
+///  - managed hybrid:    @rsp + thousands of inline -D/-I, no -include
+///  - full UBT (.o.rsp): -nostdinc++ + -isystem libc++ + --sysroot + -target
+///    + -include-pch — the only flavor carrying -nostdinc++, so its absence
+///    is the reliable "needs normalization" marker.
+static bool needsUeNormalization(const std::vector<std::string> &Args,
+                                 StringRef File) {
+  bool HasUeMarker = false;
+  bool HasFullToolchain = false;
+  for (const std::string &A : Args) {
+    if (A == "-nostdinc++")
+      HasFullToolchain = true;
+    if (!HasUeMarker &&
+        (A.find("/Engine/") != StringRef::npos ||
+         A.find("\\Engine\\") != StringRef::npos ||
+         A.find("SharedPCH.") != StringRef::npos ||
+         A.find("Definitions.") != StringRef::npos ||
+         A.find("/Intermediate/") != StringRef::npos))
+      HasUeMarker = true;
+  }
+  if (!HasUeMarker)
+    HasUeMarker = !findEngineRoot(File).empty() ||
+                  File.contains("/Intermediate/");
+  return HasUeMarker && !HasFullToolchain;
 }
 
 static std::string detectEngineRoot(const std::vector<std::string> &Args,
@@ -236,10 +242,11 @@ static bool isDropWithValueFlag(StringRef Arg) {
          Arg == "-include-pch" || Arg == "-dependency-file";
 }
 
-/// Flags dropped on their own.
+/// Flags dropped on their own. -Werror is a build-gate concern: UE headers
+/// emit warnings that must not become editor errors.
 static bool isDropFlag(StringRef Arg) {
   return Arg == "-c" || Arg == "-MD" || Arg == "-MMD" || Arg == "-save-temps" ||
-         Arg == "-###" || Arg == "-v";
+         Arg == "-###" || Arg == "-v" || Arg == "-Werror";
 }
 
 /// Joined-form flags that must be dropped entirely ("-include-pch<gch>",
@@ -321,6 +328,23 @@ cleanRspArgs(const std::vector<std::string> &Raw, StringRef EngineSourceDir) {
     const std::string &A = Raw[I];
     if (isDropFlag(A) || isJoinedDropFlag(A))
       continue;
+    // UBT compiles against a .gch PCH clangd cannot consume. The PCH's
+    // source header holds the same declarations — force-include it as a
+    // normal -include so the preamble sees an identical environment.
+    if (A == "-include-pch") {
+      ++I;
+      if (I >= Raw.size())
+        break;
+      std::string Pch = absolutize(Raw[I], EngineSourceDir);
+      if (Pch.size() > 4 && Pch.substr(Pch.size() - 4) == ".gch") {
+        std::string Src = Pch.substr(0, Pch.size() - 4);
+        if (llvm::sys::fs::exists(Src)) {
+          Out.push_back("-include");
+          Out.push_back(Src);
+        }
+      }
+      continue;
+    }
     if (isDropWithValueFlag(A)) {
       ++I; // consume the value too
       continue;
@@ -393,24 +417,38 @@ struct UeCompilationDatabase::Impl {
   }
 
   /// Best .o.rsp path for a TU (basename match under its nearest
-  /// */Intermediate/Build ancestor). "" when none.
+  /// */Intermediate/Build ancestor). "" when none. Headers fall back to
+  /// same-basename source extensions — .o.rsp files are named after the
+  /// .cpp/.cxx TU, never the .h.
   std::string findRspForFile(StringRef File) const {
     auto Idx = indexForFile(File);
     if (!Idx)
       return "";
     StringRef BaseName = llvm::sys::path::filename(File);
-    auto It = Idx->Stems.find(BaseName.str());
-    if (It == Idx->Stems.end())
-      return "";
+    llvm::SmallVector<std::string, 8> Candidates;
+    Candidates.push_back(BaseName.str());
+    StringRef Ext = llvm::sys::path::extension(BaseName);
+    if (!Ext.empty()) {
+      std::string Stem = BaseName.drop_back(Ext.size()).str();
+      for (StringRef SrcExt : {".cpp", ".cxx", ".cc", ".c", ".mm", ".m"})
+        Candidates.push_back(Stem + SrcExt.str());
+    }
     std::string Module = guessModuleName(File);
     int BestScore = -1;
     const std::string *Best = nullptr;
-    for (const std::string &P : It->second) {
-      int S = scoreRspCandidate(P, Module);
-      if (S > BestScore) {
-        BestScore = S;
-        Best = &P;
+    for (const std::string &Cand : Candidates) {
+      auto It = Idx->Stems.find(Cand);
+      if (It == Idx->Stems.end())
+        continue;
+      for (const std::string &P : It->second) {
+        int S = scoreRspCandidate(P, Module);
+        if (S > BestScore) {
+          BestScore = S;
+          Best = &P;
+        }
       }
+      if (Best)
+        break; // first candidate with any match wins
     }
     return Best ? *Best : "";
   }
@@ -418,7 +456,7 @@ struct UeCompilationDatabase::Impl {
   /// Merge .o.rsp flags into a UE-minimal command. Returns true when the
   /// command was modified.
   bool adjustCommand(tooling::CompileCommand &Cmd, StringRef File) const {
-    if (!isUeMinimalCommand(Cmd.CommandLine))
+    if (!needsUeNormalization(Cmd.CommandLine, File))
       return false;
 
     std::string EngineRoot = detectEngineRoot(Cmd.CommandLine, File);
@@ -439,11 +477,40 @@ struct UeCompilationDatabase::Impl {
             Merged.push_back(A);
           }
         };
-        for (const std::string &A : Clean)
+        // Separate flag+value pairs must dedup as a UNIT: dropping a
+        // repeated "-include"/"-I"/"-D" token while keeping its value
+        // would orphan the value as a stray operand (clangd then discards
+        // it as a non-primary input — silently losing e.g.
+        // Definitions.<Project>.h and every UE_MODULE_NAME define).
+        auto AddPair = [&](const std::string &Flag, const std::string &Val) {
+          std::string Key = Flag + "\x1f" + Val;
+          if (!Seen.count(Key)) {
+            Seen[Key] = true;
+            Merged.push_back(Flag);
+            Merged.push_back(Val);
+          }
+        };
+        for (size_t i = 0; i < Clean.size(); ++i) {
+          const std::string &A = Clean[i];
+          if ((isSeparatePathFlag(A) || isSeparateValueFlag(A)) &&
+              i + 1 < Clean.size()) {
+            AddPair(A, Clean[++i]);
+            continue;
+          }
           Add(A);
-        for (size_t I = 1; I < Cmd.CommandLine.size(); ++I)
-          if (Cmd.CommandLine[I] != Cmd.Filename)
-            Add(Cmd.CommandLine[I]);
+        }
+        for (size_t I = 1; I < Cmd.CommandLine.size(); ++I) {
+          if (Cmd.CommandLine[I] == Cmd.Filename)
+            continue;
+          const std::string &A = Cmd.CommandLine[I];
+          if ((isSeparatePathFlag(A) || isSeparateValueFlag(A)) &&
+              I + 1 < Cmd.CommandLine.size() &&
+              Cmd.CommandLine[I + 1] != Cmd.Filename) {
+            AddPair(A, Cmd.CommandLine[++I]);
+            continue;
+          }
+          Add(A);
+        }
         Cmd.CommandLine = std::move(Merged);
         Cmd.Directory = EngineSrc;
         log("UeCompilationDatabase: merged {0} flags from {1} for {2}",
