@@ -89,6 +89,7 @@ add_clang_library(clangDaemon STATIC
   FS.cpp
   FuzzyMatch.cpp
   GlobalCompilationDatabase.cpp
+  UeCompilationDatabase.cpp
   Headers.cpp
   HeaderSourceSwitch.cpp
   Hover.cpp

@@ -8,6 +8,7 @@
 
 #include "GlobalCompilationDatabase.h"
 #include "Config.h"
+#include "UeCompilationDatabase.h"
 #include "FS.h"
 #include "ProjectModules.h"
 #include "ScanningProjectModules.h"
@@ -257,8 +258,11 @@ parseJSON(PathRef Path, llvm::StringRef Data, std::string &Error) {
     // NOTE: response files have to be expanded before inference because
     // inference needs full command line to check/fix driver mode and file type.
     auto FS = llvm::vfs::getRealFileSystem();
-    return tooling::inferMissingCompileCommands(
+    auto Parsed = tooling::inferMissingCompileCommands(
         expandResponseFiles(std::move(CDB), std::move(FS)));
+    // UClangd: normalize Unreal Engine compile commands (minimal -vscode
+    // flavor gets real flags harvested from UBT *.o.rsp files).
+    return std::make_unique<UeCompilationDatabase>(std::move(Parsed), Path);
   }
   return nullptr;
 }

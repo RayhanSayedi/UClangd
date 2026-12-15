@@ -700,7 +700,7 @@ void ClangdLSPServer::onInitialize(const InitializeParams &Params,
                                     {"name", "uclangd"},
                                     {"version", versionString()},
                                     {"uclangd", true},
-                                    {"features", llvm::json::Array{}},
+                                    {"features", llvm::json::Array{"ue-compile-flags"}},
                                 });
 
   // Apply settings after we're fully initialized.
