@@ -14,21 +14,36 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cctype>
+#include <limits>
+#include <map>
 
 namespace clang {
 namespace clangd {
 namespace {
 
 //===----------------------------------------------------------------------===//
-// Specifier tables
+// Specifier value kinds (mirrors UhtSpecifierValueType in EpicGames.UHT)
 //===----------------------------------------------------------------------===//
 
-struct SpecEntry {
-  const char *Name;
-  const char *Doc;
-  /// True when the specifier takes `=value` (otherwise it is a bare flag).
-  bool HasValue = false;
+enum class UhtVal {
+  None,             // flag — `=value` is an error
+  Str,              // `=value` required
+  OptStr,           // value optional
+  SingleStr,        // exactly one value required (=x or =(x))
+  StrList,          // =(a,b,...) — any count incl. none
+  NonEmptyStrList,  // =(a,b,...) — at least one value required
+  KVList,           // =(k=v,...) required — `meta`
+  OptEqKVList,      // (k=v,...) — `=` optional
 };
+
+struct UhtSpec {
+  const char *Name;
+  UhtVal Kind;
+  const char *Doc;
+};
+
+// Tables generated from EpicGames.UHT/Specifiers/*.cs — see UeUhtTables.inc.
+#include "UeUhtTables.inc"
 
 /// `config=` values accepted by UE's config system specifier.
 const std::vector<std::pair<const char *, const char *>> &configValues() {
@@ -50,401 +65,174 @@ const std::vector<std::pair<const char *, const char *>> &configValues() {
   return V;
 }
 
-using SpecTable = llvm::ArrayRef<SpecEntry>;
-
-// Shared fragments — UE reuses the same property specifiers across macros.
-static constexpr SpecEntry kEditFlags[] = {
-    {"EditAnywhere",
-     "Property is editable in the editor details panel for placed instances "
-     "and archetypes.", false},
-    {"EditDefaultsOnly",
-     "Property is only editable on class defaults (CDO), not instances.",
-     false},
-    {"EditInstanceOnly",
-     "Property is only editable on placed instances, not on the CDO.", false},
-    {"EditFixedSize",
-     "Array property elements cannot be added/removed in the editor.", false},
-    {"VisibleAnywhere",
-     "Property is visible (read-only) in the editor details panel.", false},
-    {"VisibleDefaultsOnly",
-     "Property is visible only on class defaults in the editor.", false},
-    {"VisibleInstanceOnly",
-     "Property is visible only on placed instances in the editor.", false},
-    {"BlueprintReadOnly",
-     "Blueprints can read but not write this property.", false},
-    {"BlueprintReadWrite",
-     "Blueprints can read and write this property.", false},
-    {"SaveGame",
-     "Property is serialized when saving game state.", false},
-    {"Transient",
-     "Property is not serialized with the object.", false},
-    {"DuplicateTransient",
-     "Property is not duplicated when an object is copied.", false},
-    {"NonTransactional",
-     "Property changes do not participate in undo/redo transactions.", false},
-    {"EditorOnly",
-     "Property is stripped from non-editor builds.", false},
-    {"SimpleDisplay",
-     "Property is shown without advanced-display collapsing.", false},
-    {"AdvancedDisplay",
-     "Property is hidden under the advanced-display section.", false},
-    {"Protected",
-     "Property has protected access for Blueprints.", false},
-    {"Instanced",
-     "Property holds a UObject instance created per-owner.", false},
-    {"NoClear",
-     "Editor does not offer a 'clear' (set to nullptr) operation.", false},
-    {"ExposeOnSpawn",
-     "Property value can be set when spawning an actor.", false},
-    {"AssetRegistrySearchable",
-     "Property value is indexed by the Asset Registry.", false},
-    {"Serialize",
-     "Property is always serialized even if marked transient.", false},
-    {"SkipSerialization",
-     "Property is never serialized.", false},
-    {"TextExportTransient",
-     "Property is excluded from text (copy/paste) export.", false},
-    {"NonPIEDuplicateTransient",
-     "Property is not duplicated in PIE sessions.", false},
+/// Meta (key=value inside `meta=(...)`) specifiers — these are editor/HUD
+/// metadata keys, NOT UHT specifiers; UHT accepts arbitrary keys, so they
+/// are only used for completion/hover, never diagnostics.
+struct SpecEntry {
+  const char *Name;
+  const char *Doc;
 };
 
-static constexpr SpecEntry kUPropertyTail[] = {
-    {"Replicated",
-     "Property replicates to clients (requires GetLifetimeReplicatedProps).",
-     false},
-    {"Interp",
-     "Property interpolates smoothly on simulated proxies.", false},
-    {"ReplicatedUsing",
-     "Replication uses a notification callback instead of raw value sync.",
-     true},
-    {"RepNotify",
-     "Replication calls the OnRep_<Name> callback on clients.", false},
-    {"Config",
-     "Property value is stored in the class config hierarchy.", false},
-    {"GlobalConfig",
-     "Property value is stored in the global (engine) config.", false},
-    {"BlueprintSetter",
-     "Blueprint write access goes through the named setter function.", true},
-    {"BlueprintGetter",
-     "Blueprint read access goes through the named getter function.", true},
-    {"Category",
-     "Editor details-panel category (e.g. Category=\"Combat|Damage\").",
-     true},
-    {"DisplayName",
-     "Human-readable display name shown in the editor.", true},
-    {"meta",
-     "Additional key=value metadata consumed by UHT and the editor.",
-     true},
-};
-
-static constexpr SpecEntry kUClass[] = {
-    {"Blueprintable",
-     "Class can be subclassed in Blueprints.", false},
-    {"NotBlueprintable",
-     "Class cannot be subclassed in Blueprints (default).", false},
-    {"BlueprintType",
-     "Class can be used as a variable type in Blueprints.", false},
-    {"NotBlueprintType",
-     "Class cannot be used as a Blueprint variable type.", false},
-    {"MinimalAPI",
-     "Only exports symbols required by generated code (faster builds).",
-     false},
-    {"NotPlaceable",
-     "Class cannot be placed in levels.", false},
-    {"Abstract",
-     "Class is abstract — cannot be instantiated directly.", false},
-    {"const",
-     "All class member functions are treated as const.", false},
-    {"Deprecated",
-     "Class is deprecated; usages produce warnings.", false},
-    {"Description",
-     "Tooltip description shown in the editor.", true},
-    {"DisableEditOnInstance",
-     "Disables editing of this class's properties on instances.", false},
-    {"EditInlineNew",
-     "Allows instances of this class to be edited inline (details panel).",
-     false},
-    {"CollapseCategories",
-     "Property categories start collapsed in the editor.", false},
-    {"DontCollapseCategories",
-     "Property categories start expanded in the editor.", false},
-    {"DisplayName",
-     "Human-readable display name in the editor.", true},
-    {"HideCategories",
-     "Hides the named property categories in the editor.", true},
-    {"HideDropDown",
-     "Hides the class from certain editor drop-downs.", false},
-    {"Hidden",
-     "Class is hidden from the editor class picker.", false},
-    {"PerObjectConfig",
-     "Each object instance gets its own config section.", false},
-    {"DefaultConfig",
-     "Config is stored at class default level.", false},
-    {"config",
-     "Associates the class with a config file hierarchy.", true},
-    {"Within",
-     "Restricts valid outer objects for instances of this class.", true},
-    {"meta",
-     "Additional key=value metadata consumed by UHT.", true},
-};
-
-static constexpr SpecEntry kUStruct[] = {
-    {"BlueprintType",
-     "Struct can be used as a variable type in Blueprints.", false},
-    {"NotBlueprintType",
-     "Struct cannot be used as a Blueprint variable type.", false},
-    {"Atomic",
-     "Struct is serialized atomically (all-or-nothing).", false},
-    {"AtomicInstanced",
-     "Struct instances are serialized atomically per instance.", false},
-    {"HasNativeBreak",
-     "Struct has a native BreakStruct implementation.", false},
-    {"HasNativeMake",
-     "Struct has a native MakeStruct implementation.", false},
-};
-
-static constexpr SpecEntry kUEnum[] = {
-    {"BlueprintType",
-     "Enum can be used as a variable type in Blueprints.", false},
-    {"DisplayName",
-     "Human-readable display name in the editor.", true},
-    {"Namespace",
-     "Namespace used for generated enum wrapper types.", true},
-    {"meta",
-     "Additional key=value metadata consumed by UHT.", true},
-};
-
-static constexpr SpecEntry kUInterface[] = {
-    {"Blueprintable",
-     "Interface can be implemented in Blueprints.", false},
-    {"NotBlueprintable",
-     "Interface cannot be implemented in Blueprints.", false},
-    {"MinimalAPI",
-     "Only exports symbols required by generated code.", false},
-    {"meta",
-     "Additional key=value metadata consumed by UHT.", true},
-};
-
-static constexpr SpecEntry kUFunction[] = {
-    {"BlueprintCallable",
-     "Function can be called from Blueprints.", false},
-    {"BlueprintAuthorityOnly",
-     "Blueprint call only executes on the network authority.", false},
-    {"BlueprintCosmetic",
-     "Function runs only for cosmetic (non-gameplay) effects.", false},
-    {"BlueprintEvent",
-     "Function is exposed as a Blueprint-implementable event stub.", false},
-    {"BlueprintImplementableEvent",
-     "Function is implemented in Blueprints (native side is a stub).", false},
-    {"BlueprintNativeEvent",
-     "Function has both a native implementation and a Blueprint override.",
-     false},
-    {"BlueprintPure",
-     "Blueprint-callable function has no side effects.", false},
-    {"CallInEditor",
-     "Function can be invoked from the editor (details panel button).",
-     false},
-    {"Client",
-     "RPC executed on the owning client.", false},
-    {"Server",
-     "RPC executed on the server.", false},
-    {"NetMulticast",
-     "RPC executed on the server and all clients.", false},
-    {"Reliable",
-     "RPC is delivered reliably (ordered, acknowledged).", false},
-    {"Unreliable",
-     "RPC may be dropped under network pressure.", false},
-    {"WithValidation",
-     "Server RPC validates parameters via a *_Validate function.", false},
-    {"Const",
-     "Function does not modify the object.", false},
-    {"Exec",
-     "Function is executable from the in-game console.", false},
-    {"SealedEvent",
-     "Blueprint event cannot be overridden further down the hierarchy.",
-     false},
-    {"Category",
-     "Blueprint palette category (e.g. Category=\"Combat\").", true},
-    {"DisplayName",
-     "Human-readable display name in Blueprints/editor.", true},
-    {"meta",
-     "Additional key=value metadata consumed by UHT.", true},
-};
-
-static constexpr SpecEntry kUDelegate[] = {
-    {"BlueprintAuthorityOnly",
-     "Delegate broadcast only executes on the network authority.", false},
-    {"Category",
-     "Blueprint palette category for the delegate.", true},
-    {"DisplayName",
-     "Human-readable display name.", true},
-    {"meta",
-     "Additional key=value metadata consumed by UHT.", true},
-};
-
-/// Meta (key=value inside `meta=(...)`) specifiers — shared across macros.
 static constexpr SpecEntry kMeta[] = {
     {"AllowPrivateAccess",
-     "Allows Blueprints to access private/protected members.", true},
+     "Allows Blueprints to access private/protected members."},
     {"AllowAbstract",
-     "Allows abstract classes/functions where normally forbidden.", true},
+     "Allows abstract classes/functions where normally forbidden."},
     {"AllowPreserveOrder",
-     "Preserves member order in serialized data.", true},
+     "Preserves member order in serialized data."},
     {"ArrayClamp",
-     "Clamps array index in editor widgets.", true},
+     "Clamps array index in editor widgets."},
     {"ArraySize",
-     "Fixes the array size in the editor.", true},
+     "Fixes the array size in the editor."},
     {"AssetBundles",
-     "Declares asset bundle rules for this property.", true},
+     "Declares asset bundle rules for this property."},
     {"BlueprintGetter",
-     "Getter used for this property in Blueprints.", true},
+     "Getter used for this property in Blueprints."},
     {"BlueprintSetter",
-     "Setter used for this property in Blueprints.", true},
+     "Setter used for this property in Blueprints."},
     {"BlueprintSpawnableComponent",
-     "Component can be added via the Blueprint component palette.", true},
+     "Component can be added via the Blueprint component palette."},
     {"BlueprintType",
-     "Overrides Blueprint type visibility for this member.", true},
+     "Overrides Blueprint type visibility for this member."},
     {"Categories",
-     "Restricts valid category values (comma-separated).", true},
+     "Restricts valid category values (comma-separated)."},
     {"ClampMin",
-     "Minimum value for numeric editor widgets.", true},
+     "Minimum value for numeric editor widgets."},
     {"ClampMax",
-     "Maximum value for numeric editor widgets.", true},
+     "Maximum value for numeric editor widgets."},
     {"CompactNodeTitle",
-     "Uses a compact title for this node in Blueprints.", true},
+     "Uses a compact title for this node in Blueprints."},
     {"ContentDir",
-     "Restricts the asset picker to a content directory.", true},
+     "Restricts the asset picker to a content directory."},
     {"DeprecatedFunction",
-     "Marks the function deprecated with an optional message.", true},
+     "Marks the function deprecated with an optional message."},
     {"DeprecationMessage",
-     "Message shown when using a deprecated member.", true},
+     "Message shown when using a deprecated member."},
     {"DisplayName",
-     "Display name override for editor/Blueprint UI.", true},
+     "Display name override for editor/Blueprint UI."},
     {"DisplayPriority",
-     "Ordering priority in editor panels.", true},
+     "Ordering priority in editor panels."},
     {"EditCondition",
-     "Boolean expression gating editability of the property.", true},
+     "Boolean expression gating editability of the property."},
     {"EditConditionHides",
-     "Hides the property entirely when EditCondition is false.", true},
+     "Hides the property entirely when EditCondition is false."},
     {"ExpandEnumAsByteFlags",
-     "Treats the enum as bit flags in the editor.", true},
+     "Treats the enum as bit flags in the editor."},
     {"ExposeFunctionCategories",
-     "Exposes function categories on the actor in Blueprints.", true},
+     "Exposes function categories on the actor in Blueprints."},
     {"ExposeOnSpawn",
-     "Exposes the property on actor spawn in Blueprints.", true},
+     "Exposes the property on actor spawn in Blueprints."},
     {"FilePathFilter",
-     "File-extension filter for file picker widgets.", true},
+     "File-extension filter for file picker widgets."},
     {"ForceAsFunction",
-     "Forces the member to appear as a function node.", true},
+     "Forces the member to appear as a function node."},
     {"FullyExpand",
-     "Struct property is fully expanded in the editor.", true},
+     "Struct property is fully expanded in the editor."},
     {"GetByRef",
-     "Blueprint getter returns by reference.", true},
+     "Blueprint getter returns by reference."},
     {"HideInDetailPanel",
-     "Hides the property from the details panel.", true},
+     "Hides the property from the details panel."},
     {"InlineEditConditionToggle",
-     "Renders EditCondition as an inline toggle.", true},
+     "Renders EditCondition as an inline toggle."},
     {"IsBlueprintBase",
-     "Marks the class as a Blueprint base class.", true},
+     "Marks the class as a Blueprint base class."},
     {"KeyFriendlyName",
-     "Display name for an input key in the editor.", true},
+     "Display name for an input key in the editor."},
     {"Latent",
-     "Function is a latent (latent-action) Blueprint node.", true},
+     "Function is a latent (latent-action) Blueprint node."},
     {"MakeEditWidget",
-     "Renders the property with an inline edit widget.", true},
+     "Renders the property with an inline edit widget."},
     {"MakeVisibleDefaults",
-     "Shows defaults for this property inline.", true},
+     "Shows defaults for this property inline."},
     {"MultiSelect",
-     "Allows multi-selection for enum properties.", true},
+     "Allows multi-selection for enum properties."},
     {"MustImplement",
-     "Requires the outer class to implement the given interface.", true},
+     "Requires the outer class to implement the given interface."},
     {"NoResetToDefault",
-     "Removes the reset-to-default context menu entry.", true},
+     "Removes the reset-to-default context menu entry."},
     {"NotPlaceable",
-     "Prevents placement in levels for this member.", true},
+     "Prevents placement in levels for this member."},
     {"PinHidden",
-     "Hides this pin on Blueprint nodes.", true},
+     "Hides this pin on Blueprint nodes."},
     {"PrioritizeCategories",
-     "Orders category sections by the given priority.", true},
+     "Orders category sections by the given priority."},
     {"RelativePath",
-     "Makes file paths relative to the project content dir.", true},
+     "Makes file paths relative to the project content dir."},
     {"RestrictKeys",
-     "Restricts which input keys trigger the function.", true},
+     "Restricts which input keys trigger the function."},
     {"ScriptName",
-     "Renames the member for the Python/script API.", true},
+     "Renames the member for the Python/script API."},
     {"ShowOnlyInnerProperties",
-     "Shows only inner properties in the details panel.", true},
+     "Shows only inner properties in the details panel."},
     {"ShortTooltip",
-     "Short tooltip text for editor UI.", true},
+     "Short tooltip text for editor UI."},
     {"SortPriority",
-     "Sorting priority within its category.", true},
+     "Sorting priority within its category."},
     {"ToolTip",
-     "Tooltip text for editor UI.", true},
+     "Tooltip text for editor UI."},
     {"UIMax",
-     "Maximum value for numeric spin boxes.", true},
+     "Maximum value for numeric spin boxes."},
     {"UIMin",
-     "Minimum value for numeric spin boxes.", true},
+     "Minimum value for numeric spin boxes."},
     {"UnsafeDuringActorConstruction",
-     "Marks the function unsafe to call during actor construction.", true},
+     "Marks the function unsafe to call during actor construction."},
     {"WorldContext",
-     "Marks a parameter as the world-context object.", true},
+     "Marks a parameter as the world-context object."},
 };
 
-SpecTable tableForMacro(llvm::StringRef Macro) {
-  if (Macro == "UCLASS")
-    return kUClass;
-  if (Macro == "UENUM")
-    return kUEnum;
-  if (Macro == "UINTERFACE")
-    return kUInterface;
-  if (Macro == "UFUNCTION")
-    return kUFunction;
-  if (Macro == "UDELEGATE")
-    return kUDelegate;
-  return {};
+/// Effective specifier set for a macro = UHT "Default" table + the
+/// macro's leaf table. UHT table inheritance resolves to exactly this —
+/// Object/Field/Struct/ClassBase carry no specifiers of their own.
+/// UDELEGATE shares the Function table; UPROPERTY uses PropertyMember.
+const std::vector<UhtSpec> &specsForMacro(llvm::StringRef Macro) {
+  static std::map<std::string, std::vector<UhtSpec>> Cache;
+  std::string Key = Macro.str();
+  auto It = Cache.find(Key);
+  if (It != Cache.end())
+    return It->second;
+
+  const UhtSpec *Leaf = nullptr;
+  size_t LeafN = 0;
+  if (Macro == "UCLASS") {
+    Leaf = kUhtClass;
+    LeafN = std::size(kUhtClass);
+  } else if (Macro == "UINTERFACE") {
+    Leaf = kUhtInterface;
+    LeafN = std::size(kUhtInterface);
+  } else if (Macro == "UENUM") {
+    Leaf = kUhtEnum;
+    LeafN = std::size(kUhtEnum);
+  } else if (Macro == "UFUNCTION" || Macro == "UDELEGATE") {
+    Leaf = kUhtFunction;
+    LeafN = std::size(kUhtFunction);
+  } else if (Macro == "USTRUCT") {
+    Leaf = kUhtScriptStruct;
+    LeafN = std::size(kUhtScriptStruct);
+  } else if (Macro == "UPROPERTY") {
+    Leaf = kUhtPropertyMember;
+    LeafN = std::size(kUhtPropertyMember);
+  }
+  std::vector<UhtSpec> V(kUhtDefault, kUhtDefault + std::size(kUhtDefault));
+  if (Leaf)
+    V.insert(V.end(), Leaf, Leaf + LeafN);
+  return Cache.emplace(std::move(Key), std::move(V)).first->second;
 }
 
-/// UPROPERTY = shared edit flags + property tail. Built once.
-const std::vector<SpecEntry> &uPropertyTable() {
-  static const std::vector<SpecEntry> V = [] {
-    std::vector<SpecEntry> Out;
-    for (const SpecEntry &E : kEditFlags)
-      Out.push_back(E);
-    for (const SpecEntry &E : kUPropertyTail)
-      Out.push_back(E);
-    return Out;
-  }();
-  return V;
+/// UHT specifier lookup is OrdinalIgnoreCase.
+bool specNameEq(llvm::StringRef A, llvm::StringRef B) {
+  if (A.size() != B.size())
+    return false;
+  for (size_t I = 0; I < A.size(); ++I)
+    if (tolower(A[I]) != tolower(B[I]))
+      return false;
+  return true;
 }
 
-/// USTRUCT = shared edit flags + struct extras. Built once.
-const std::vector<SpecEntry> &uStructTable() {
-  static const std::vector<SpecEntry> V = [] {
-    std::vector<SpecEntry> Out;
-    for (const SpecEntry &E : kEditFlags)
-      Out.push_back(E);
-    for (const SpecEntry &E : kUStruct)
-      Out.push_back(E);
-    Out.push_back({"NotBlueprintType",
-                   "Struct cannot be used as a Blueprint variable type.",
-                   false});
-    Out.push_back({"Category", "Editor details-panel category.", true});
-    Out.push_back({"DisplayName", "Human-readable display name.", true});
-    Out.push_back(
-        {"meta", "Additional key=value metadata consumed by UHT.", true});
-    return Out;
-  }();
-  return V;
-}
-
-llvm::ArrayRef<SpecEntry> specTableFor(llvm::StringRef Macro, bool InMeta) {
-  if (InMeta)
-    return kMeta;
-  if (Macro == "UPROPERTY")
-    return uPropertyTable();
-  if (Macro == "USTRUCT")
-    return uStructTable();
-  return tableForMacro(Macro);
+const UhtSpec *findUhtSpec(const std::vector<UhtSpec> &V, llvm::StringRef Name) {
+  for (const UhtSpec &S : V)
+    if (specNameEq(S.Name, Name))
+      return &S;
+  return nullptr;
 }
 
 //===----------------------------------------------------------------------===//
@@ -572,7 +360,7 @@ std::vector<MacroSpan> findSpecifierMacros(llvm::StringRef Masked) {
            (isalnum(Masked[J]) || Masked[J] == '_'))
       ++J;
     llvm::StringRef Word = Masked.substr(I, J - I);
-    // Skip if preceded by identifier char, '.', '>' (->) or ':' (::*).
+    // Skip if preceded by identifier char, '.', '>' (->) or ':' (:: *).
     bool Preceded =
         I > 0 && (isalnum(Masked[I - 1]) || Masked[I - 1] == '_' ||
                   Masked[I - 1] == '.' || Masked[I - 1] == '>' ||
@@ -641,7 +429,7 @@ UeSpecifierContext analyzeArgs(llvm::StringRef Masked,
             while (P > Span.OpenParen &&
                    (isalnum(Masked[P - 1]) || Masked[P - 1] == '_'))
               --P;
-            IsMeta = Masked.substr(P, E - P) == "meta";
+            IsMeta = specNameEq(Masked.substr(P, E - P), "meta");
           }
           // Match this group's close paren.
           int D2 = 0;
@@ -739,6 +527,138 @@ UeSpecifierContext analyzeArgs(llvm::StringRef Masked,
   return Ctx;
 }
 
+//===----------------------------------------------------------------------===//
+// Specifier-use parsing for diagnostics
+//===----------------------------------------------------------------------===//
+
+/// One top-level specifier occurrence inside a macro invocation.
+struct SpecUse {
+  llvm::StringRef Written;   // as written (masked source)
+  llvm::StringRef Canon;     // canonical table name, "" if unknown
+  const UhtSpec *Spec = nullptr;
+  size_t NameBegin = 0, NameEnd = 0;
+  bool HasEq = false;        // `=` present after the name
+  bool ValueIsList = false;  // value is `(...)` (with or without `=`)
+  int ListItems = -1;        // top-level items inside the list, -1 unknown
+  std::string Value;         // masked value text (trimmed) for flag checks
+};
+
+/// Count top-level comma-separated items inside Masked[Open+1, Close).
+int countListItems(llvm::StringRef Masked, size_t Open, size_t Close) {
+  // Find matching close for Open.
+  int Depth = 0;
+  size_t End = Masked.size();
+  for (size_t I = Open; I < Masked.size(); ++I) {
+    if (Masked[I] == '(')
+      ++Depth;
+    else if (Masked[I] == ')') {
+      if (--Depth == 0) {
+        End = I;
+        break;
+      }
+    }
+  }
+  if (Close != llvm::StringRef::npos && Close < End)
+    End = Close;
+  int Commas = 0;
+  bool Any = false;
+  Depth = 0;
+  for (size_t I = Open + 1; I < End; ++I) {
+    char C = Masked[I];
+    if (C == '(')
+      ++Depth;
+    else if (C == ')')
+      --Depth;
+    else if (C == ',' && Depth == 0)
+      ++Commas;
+    else if (!isspace(C))
+      Any = true;
+  }
+  return Any ? Commas + 1 : 0;
+}
+
+/// Parse every top-level comma-separated segment of Span's argument list
+/// into a SpecUse (name + value shape). Works on the masked source.
+std::vector<SpecUse> parseSpecUses(llvm::StringRef Masked,
+                                   const MacroSpan &Span,
+                                   const std::vector<UhtSpec> &Table) {
+  std::vector<SpecUse> Out;
+  size_t End = std::min(Span.CloseParen, Masked.size());
+  int Depth = 0;
+  size_t Seg = Span.OpenParen + 1;
+  auto Flush = [&](size_t B, size_t E) {
+    size_t I = B;
+    while (I < E && isspace(Masked[I]))
+      ++I;
+    if (I >= E || !(isalpha(Masked[I]) || Masked[I] == '_'))
+      return;
+    size_t J = I + 1;
+    while (J < E && (isalnum(Masked[J]) || Masked[J] == '_'))
+      ++J;
+    SpecUse U;
+    U.Written = Masked.substr(I, J - I);
+    U.NameBegin = I;
+    U.NameEnd = J;
+    U.Spec = findUhtSpec(Table, U.Written);
+    U.Canon = U.Spec ? U.Spec->Name : "";
+
+    // Analyze what follows the name: `=`, `(...)`, or nothing.
+    size_t P = J;
+    while (P < E && isspace(Masked[P]))
+      ++P;
+    if (P < E && Masked[P] == '=') {
+      U.HasEq = true;
+      ++P;
+      while (P < E && isspace(Masked[P]))
+        ++P;
+    }
+    if (P < E && Masked[P] == '(') {
+      U.ValueIsList = true;
+      U.ListItems = countListItems(Masked, P, E);
+      // Value text for flag checks: inner of the list is rarely needed;
+      // keep the whole parenthesized text trimmed.
+      size_t Q = P;
+      int D = 0;
+      for (; Q < E; ++Q) {
+        if (Masked[Q] == '(')
+          ++D;
+        else if (Masked[Q] == ')') {
+          if (--D == 0)
+            break;
+        }
+      }
+      U.Value = Masked.substr(P, std::min(Q + 1, E) - P).str();
+    } else {
+      U.Value = Masked.substr(P, E - P).rtrim(' ').str();
+    }
+    Out.push_back(std::move(U));
+  };
+  for (size_t I = Span.OpenParen + 1; I < End; ++I) {
+    char C = Masked[I];
+    if (C == '(') {
+      ++Depth;
+    } else if (C == ')') {
+      if (Depth == 0) {
+        Flush(Seg, I);
+        return Out;
+      }
+      --Depth;
+    } else if (C == ',' && Depth == 0) {
+      Flush(Seg, I);
+      Seg = I + 1;
+    }
+  }
+  Flush(Seg, End);
+  return Out;
+}
+
+bool hasSpec(const std::vector<SpecUse> &Uses, llvm::StringRef Canon) {
+  for (const SpecUse &U : Uses)
+    if (U.Canon == Canon)
+      return true;
+  return false;
+}
+
 } // namespace
 
 std::optional<UeSpecifierContext>
@@ -765,11 +685,13 @@ detectUeSpecifierContext(llvm::StringRef Contents, Position Pos) {
 namespace {
 
 CodeCompletion makeCompletion(llvm::StringRef Name, llvm::StringRef Doc,
-                              CompletionItemKind Kind) {
+                              CompletionItemKind Kind,
+                              llvm::StringRef SnippetSuffix = "") {
   CodeCompletion Item;
   Item.Name = Name.str();
   Item.FilterText = Name.str();
   Item.Kind = Kind;
+  Item.SnippetSuffix = SnippetSuffix.str();
   if (!Doc.empty()) {
     markup::Document D;
     D.addParagraph().appendText(Doc);
@@ -778,16 +700,39 @@ CodeCompletion makeCompletion(llvm::StringRef Name, llvm::StringRef Doc,
   return Item;
 }
 
+llvm::StringRef snippetForKind(UhtVal Kind) {
+  switch (Kind) {
+  case UhtVal::None:
+    return "";
+  case UhtVal::Str:
+  case UhtVal::OptStr:
+  case UhtVal::SingleStr:
+    return "=${0}";
+  case UhtVal::StrList:
+  case UhtVal::NonEmptyStrList:
+  case UhtVal::KVList:
+  case UhtVal::OptEqKVList:
+    return "=(${0})";
+  }
+  return "";
+}
+
 } // namespace
 
 std::vector<CodeCompletion>
 ueSpecifierCompletions(const UeSpecifierContext &Ctx) {
   std::vector<CodeCompletion> Out;
-  auto Table = specTableFor(Ctx.Macro, Ctx.InMeta);
+
+  if (Ctx.InMeta) {
+    for (const SpecEntry &E : kMeta)
+      Out.push_back(makeCompletion(E.Name, E.Doc,
+                                   CompletionItemKind::Property));
+    return Out;
+  }
 
   if (!Ctx.ValueKey.empty()) {
     // Value position: offer known values for keys we understand.
-    if (Ctx.ValueKey == "config") {
+    if (specNameEq(Ctx.ValueKey, "config")) {
       for (const auto &[V, D] : configValues())
         Out.push_back(makeCompletion(V, D, CompletionItemKind::Value));
       return Out;
@@ -795,15 +740,10 @@ ueSpecifierCompletions(const UeSpecifierContext &Ctx) {
     return {}; // unknown value domain → let caller fall back
   }
 
-  for (const SpecEntry &E : Table) {
-    // Return everything — tables are small and the client fuzzy-matches
-    // against filterText, so pre-filtering here would break abbreviations.
-    auto Item = makeCompletion(E.Name, E.Doc, CompletionItemKind::Property);
-    // `Key=` specifiers get an `=` snippet suffix so completion lands the
-    // cursor ready for the value.
-    if (E.HasValue)
-      Item.SnippetSuffix = "=${0}";
-    Out.push_back(std::move(Item));
+  for (const UhtSpec &S : specsForMacro(Ctx.Macro)) {
+    Out.push_back(makeCompletion(S.Name, S.Doc,
+                                 CompletionItemKind::Property,
+                                 snippetForKind(S.Kind)));
   }
   return Out;
 }
@@ -833,72 +773,328 @@ ueSpecifierDocumentation(llvm::StringRef Contents, Position Pos) {
   std::string TokStr = Masked.substr(B, E - B);
   llvm::StringRef Tok = TokStr;
 
-  auto Table = specTableFor(Ctx->Macro, Ctx->InMeta);
-  for (const SpecEntry &S : Table)
-    if (Tok == S.Name)
-      return std::string(S.Doc);
-  // config= values carry their own documentation.
-  if (Ctx->ValueKey == "config")
+  if (Ctx->InMeta) {
+    for (const SpecEntry &S : kMeta)
+      if (specNameEq(Tok, S.Name))
+        return std::string(S.Doc);
+    if (specNameEq(Ctx->ValueKey, "config"))
+      for (const auto &[V, D] : configValues())
+        if (specNameEq(Tok, V))
+          return std::string(D);
+    return std::nullopt;
+  }
+
+  for (const UhtSpec &S : specsForMacro(Ctx->Macro))
+    if (specNameEq(Tok, S.Name))
+      return S.Doc[0] ? std::string(S.Doc)
+                      : std::string("UE specifier");
+  if (specNameEq(Ctx->ValueKey, "config"))
     for (const auto &[V, D] : configValues())
-      if (Tok == V)
+      if (specNameEq(Tok, V))
         return std::string(D);
   return std::nullopt;
 }
 
 namespace {
 
-/// A top-level specifier-name token inside a macro invocation.
-struct SpecName {
-  llvm::StringRef Name; // into the masked source
-  size_t Begin = 0;     // byte offset in the (unmasked) contents
-  size_t End = 0;
-};
-
-/// Leading identifier of each top-level comma-separated segment inside
-/// Span's argument list. `meta=(...)` groups are single segments whose
-/// name is `meta` (their inner keys are not validated — meta is
-/// extensible and plugin-defined).
-std::vector<SpecName> topLevelSpecNames(llvm::StringRef Masked,
-                                        const MacroSpan &Span) {
-  std::vector<SpecName> Out;
-  size_t End = std::min(Span.CloseParen, Masked.size());
-  int Depth = 0;
-  size_t Seg = Span.OpenParen + 1;
-  auto Flush = [&](size_t B, size_t E) {
-    size_t I = B;
-    while (I < E && isspace(Masked[I]))
-      ++I;
-    if (I >= E || !(isalpha(Masked[I]) || Masked[I] == '_'))
-      return;
-    size_t J = I + 1;
-    while (J < E && (isalnum(Masked[J]) || Masked[J] == '_'))
-      ++J;
-    Out.push_back({Masked.substr(I, J - I), I, J});
-  };
-  for (size_t I = Span.OpenParen + 1; I < End; ++I) {
-    char C = Masked[I];
-    if (C == '(') {
-      ++Depth;
-    } else if (C == ')') {
-      if (Depth == 0) {
-        Flush(Seg, I);
-        return Out;
-      }
-      --Depth;
-    } else if (C == ',' && Depth == 0) {
-      Flush(Seg, I);
-      Seg = I + 1;
-    }
-  }
-  Flush(Seg, End);
-  return Out;
+Diag makeSpecDiag(llvm::StringRef Contents, llvm::StringRef FileName,
+                  DiagnosticsEngine::Level Sev, llvm::StringRef Msg,
+                  size_t Begin, size_t End) {
+  Diag D;
+  D.Source = Diag::Clangd;
+  D.Severity = Sev;
+  D.InsideMainFile = true;
+  D.File = FileName.str();
+  D.AbsFile = FileName.str();
+  D.Message = Msg.str();
+  D.Range = {offsetToPosition(Contents, Begin),
+             offsetToPosition(Contents, End)};
+  return D;
 }
 
-const SpecEntry *findSpecEntry(llvm::StringRef Macro, llvm::StringRef Name) {
-  for (const SpecEntry &E : specTableFor(Macro, false))
-    if (Name == E.Name)
-      return &E;
-  return nullptr;
+/// Case-insensitive "is this written specifier one of Canon...".
+bool isAny(const SpecUse &U, std::initializer_list<const char *> Names) {
+  for (const char *N : Names)
+    if (U.Canon == N)
+      return true;
+  return false;
+}
+
+/// Value of a specifier written as `=false`/`=0` (BlueprintPure-style
+/// negation). Masked source keeps identifiers, blanks string literals.
+bool isFalseValue(const SpecUse &U) {
+  llvm::StringRef V = U.Value;
+  V = V.trim();
+  if (V.starts_with("("))
+    V = V.drop_front().take_while([](char C) { return C != ')'; }).trim();
+  V = V.trim();
+  if (V.ends_with(")"))
+    V = V.drop_back().rtrim();
+  return specNameEq(V, "false") || specNameEq(V, "0");
+}
+
+/// Body range {Begin,End} of a type macro's `{...}` (brace-matched on the
+/// masked source). Begin/End are offsets of the braces.
+bool findTypeBody(llvm::StringRef Masked, const MacroSpan &Span,
+                  size_t &BodyBegin, size_t &BodyEnd) {
+  if (Span.Name != "UCLASS" && Span.Name != "USTRUCT" && Span.Name !=
+                               "UENUM" && Span.Name != "UINTERFACE")
+    return false;
+  // First '{' or ';' after the arg list — ';' means a declaration w/o body.
+  size_t I = Span.CloseParen + 1;
+  while (I < Masked.size() && Masked[I] != '{' && Masked[I] != ';' &&
+         Masked[I] != '}')
+    ++I;
+  if (I >= Masked.size() || Masked[I] != '{')
+    return false;
+  int Depth = 0;
+  for (size_t K = I; K < Masked.size(); ++K) {
+    if (Masked[K] == '{')
+      ++Depth;
+    else if (Masked[K] == '}') {
+      if (--Depth == 0) {
+        BodyBegin = I;
+        BodyEnd = K;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// Emit UHT-parity diagnostics for one macro invocation.
+void validateMacroUse(llvm::StringRef Contents, llvm::StringRef FileName,
+                      const MacroSpan &Span, llvm::StringRef Masked,
+                      const std::vector<MacroSpan> &AllSpans,
+                      std::vector<Diag> &Out) {
+  const std::vector<UhtSpec> &Table = specsForMacro(Span.Name);
+  std::vector<SpecUse> Uses = parseSpecUses(Masked, Span, Table);
+
+  // Enclosing type for UPROPERTY (struct-member rules): smallest type
+  // body containing the invocation decides.
+  bool InStruct = false;
+  if (Span.Name == "UPROPERTY") {
+    size_t Best = std::numeric_limits<size_t>::max();
+    for (const MacroSpan &T : AllSpans) {
+      size_t B, E;
+      if (!findTypeBody(Masked, T, B, E))
+        continue;
+      if (Span.OpenParen > B && Span.OpenParen < E && E - B < Best) {
+        Best = E - B;
+        InStruct = T.Name == "USTRUCT";
+      }
+    }
+  }
+
+  auto Err = [&](llvm::StringRef Msg, size_t B, size_t E) {
+    Out.push_back(makeSpecDiag(Contents, FileName, DiagnosticsEngine::Error,
+                               Msg, B, E));
+  };
+  auto Warn = [&](llvm::StringRef Msg, size_t B, size_t E) {
+    Out.push_back(makeSpecDiag(Contents, FileName, DiagnosticsEngine::Warning,
+                               Msg, B, E));
+  };
+
+  // 1) Per-specifier name + value-form validation (UhtSpecifierParser).
+  for (const SpecUse &U : Uses) {
+    if (U.Canon.empty()) {
+      Err("Unknown specifier '" + U.Written.str() + "' found while parsing " +
+              Span.Name.str() + "()",
+          U.NameBegin, U.NameEnd);
+      continue;
+    }
+    switch (U.Spec->Kind) {
+    case UhtVal::None:
+      if (U.HasEq)
+        Err("The specifier '" + U.Written.str() +
+                "' found a value when none was expected",
+            U.NameBegin, U.NameEnd);
+      break;
+    case UhtVal::Str:
+      if (!U.HasEq)
+        Err("The specifier '" + U.Written.str() + "' expects a value",
+            U.NameBegin, U.NameEnd);
+      break;
+    case UhtVal::SingleStr:
+      if (!U.HasEq && !U.ValueIsList)
+        Err("The specifier '" + U.Written.str() + "' expects a single value",
+            U.NameBegin, U.NameEnd);
+      else if (U.ValueIsList && U.ListItems != 1)
+        Err("The specifier '" + U.Written.str() + "' expects a single value",
+            U.NameBegin, U.NameEnd);
+      break;
+    case UhtVal::NonEmptyStrList:
+      if ((!U.HasEq && !U.ValueIsList) ||
+          (U.ValueIsList && U.ListItems == 0))
+        Err("The specifier '" + U.Written.str() +
+                "' expects at list one value",
+            U.NameBegin, U.NameEnd);
+      break;
+    case UhtVal::KVList:
+      if (!(U.HasEq && U.ValueIsList))
+        Err("The specifier '" + U.Written.str() +
+                "' expects a =(key=value,...) list",
+            U.NameBegin, U.NameEnd);
+      break;
+    case UhtVal::OptStr:
+    case UhtVal::StrList:
+    case UhtVal::OptEqKVList:
+      break;
+    }
+  }
+
+  // 2) Cross-specifier rules, mirroring the UHT specifier bodies.
+  if (Span.Name == "UPROPERTY") {
+    // Edit/visibility group — only one allowed (SeenEditSpecifier).
+    static const char *kEditVis[] = {
+        "EditAnywhere",   "EditInstanceOnly", "EditDefaultsOnly",
+        "VisibleAnywhere", "VisibleInstanceOnly", "VisibleDefaultsOnly",
+    };
+    bool SeenEdit = false;
+    for (const SpecUse &U : Uses) {
+      bool InGroup = false;
+      for (const char *N : kEditVis)
+        if (U.Canon == N)
+          InGroup = true;
+      if (!InGroup)
+        continue;
+      if (SeenEdit)
+        Err("Found more than one edit/visibility specifier (" +
+                U.Written.str() + "), only one is allowed",
+            U.NameBegin, U.NameEnd);
+      SeenEdit = true;
+    }
+    // BlueprintReadOnly vs BlueprintReadWrite/BlueprintSetter (ordered).
+    bool SeenWrite = false, SeenReadOnly = false;
+    for (const SpecUse &U : Uses) {
+      if (U.Canon == "BlueprintReadWrite") {
+        if (SeenReadOnly)
+          Err("Cannot specify a property as being both BlueprintReadOnly "
+              "and BlueprintReadWrite.",
+              U.NameBegin, U.NameEnd);
+        SeenWrite = true;
+      } else if (U.Canon == "BlueprintReadOnly") {
+        if (SeenWrite)
+          Err("Cannot specify both BlueprintReadOnly and BlueprintReadWrite "
+              "or BlueprintSetter.",
+              U.NameBegin, U.NameEnd);
+        SeenReadOnly = true;
+      } else if (U.Canon == "BlueprintSetter") {
+        if (SeenReadOnly)
+          Err("Cannot specify a property as being both BlueprintReadOnly and "
+              "having a BlueprintSetter.",
+              U.NameBegin, U.NameEnd);
+        SeenWrite = true;
+      }
+    }
+    // Struct-member restrictions.
+    if (InStruct) {
+      for (const SpecUse &U : Uses)
+        if (isAny(U, {"Replicated", "ReplicatedUsing"}))
+          Err("Struct members cannot be replicated", U.NameBegin, U.NameEnd);
+        else if (U.Canon == "BlueprintSetter")
+          Err("Cannot specify BlueprintSetter for a struct member.",
+              U.NameBegin, U.NameEnd);
+        else if (U.Canon == "BlueprintGetter")
+          Err("Cannot specify BlueprintGetter for a struct member.",
+              U.NameBegin, U.NameEnd);
+    } else {
+      for (const SpecUse &U : Uses)
+        if (U.Canon == "NotReplicated")
+          Err("Only Struct members can be marked NotReplicated",
+              U.NameBegin, U.NameEnd);
+    }
+    // Deprecated specifiers.
+    for (const SpecUse &U : Uses) {
+      if (U.Canon == "Localized")
+        Err("The Localized specifier is deprecated", U.NameBegin, U.NameEnd);
+      else if (U.Canon == "EditInline")
+        Err("EditInline is deprecated. Remove it, or use Instanced instead.",
+            U.NameBegin, U.NameEnd);
+      else if (U.Canon == "RepRetry")
+        Err("'RepRetry' is deprecated.", U.NameBegin, U.NameEnd);
+      else if (U.Canon == "NonPIETransient")
+        Warn("NonPIETransient is deprecated - NonPIEDuplicateTransient "
+             "should be used instead",
+             U.NameBegin, U.NameEnd);
+    }
+  } else if (Span.Name == "UFUNCTION" || Span.Name == "UDELEGATE") {
+    bool Net = hasSpec(Uses, "Client") || hasSpec(Uses, "Server") ||
+               hasSpec(Uses, "NetMulticast") || hasSpec(Uses, "Remote") ||
+               hasSpec(Uses, "ServiceRequest") ||
+               hasSpec(Uses, "ServiceResponse");
+    bool Service = hasSpec(Uses, "ServiceRequest") ||
+                   hasSpec(Uses, "ServiceResponse");
+    bool Reliable = hasSpec(Uses, "Reliable");
+    bool Unreliable = hasSpec(Uses, "Unreliable");
+    bool BpEvent = hasSpec(Uses, "BlueprintImplementableEvent") ||
+                   hasSpec(Uses, "BlueprintNativeEvent");
+    bool Exec = hasSpec(Uses, "Exec");
+
+    if (Net) {
+      if (BpEvent || Exec)
+        Err("Replicated functions can not be blueprint events or exec",
+            Span.OpenParen + 1, Span.CloseParen);
+      if (!Service && !Reliable && !Unreliable)
+        Err("Replicated function: 'reliable' or 'unreliable' is required",
+            Span.OpenParen + 1, Span.CloseParen);
+      if (Reliable && Unreliable && !Service)
+        Err("'reliable' and 'unreliable' are mutually exclusive",
+            Span.OpenParen + 1, Span.CloseParen);
+    } else {
+      if (Reliable) {
+        for (const SpecUse &U : Uses)
+          if (U.Canon == "Reliable")
+            Err("'reliable' specified without 'client' or 'server'",
+                U.NameBegin, U.NameEnd);
+      } else if (Unreliable) {
+        for (const SpecUse &U : Uses)
+          if (U.Canon == "Unreliable")
+            Err("'unreliable' specified without 'client' or 'server'",
+                U.NameBegin, U.NameEnd);
+      }
+    }
+    if (BpEvent && (hasSpec(Uses, "BlueprintGetter") ||
+                    hasSpec(Uses, "BlueprintSetter")))
+      Err("Function cannot be a blueprint event and a blueprint getter or "
+          "setter.",
+          Span.OpenParen + 1, Span.CloseParen);
+    if (hasSpec(Uses, "BlueprintImplementableEvent") &&
+        hasSpec(Uses, "BlueprintNativeEvent"))
+      Err("A function cannot be both BlueprintNativeEvent and "
+          "BlueprintImplementableEvent!",
+          Span.OpenParen + 1, Span.CloseParen);
+    // BlueprintPure vs BlueprintPure=false (ForceBlueprintImpure).
+    bool SawPure = false, SawImpure = false;
+    const SpecUse *LastBp = nullptr;
+    for (const SpecUse &U : Uses) {
+      if (U.Canon != "BlueprintPure")
+        continue;
+      LastBp = &U;
+      if (isFalseValue(U))
+        SawImpure = true;
+      else
+        SawPure = true;
+    }
+    if (SawPure && SawImpure && LastBp)
+      Err("BlueprintPure (or BlueprintPure=true) and BlueprintPure=false "
+          "should not both appear on the same function, they are mutually "
+          "exclusive",
+          LastBp->NameBegin, LastBp->NameEnd);
+  } else if (Span.Name == "UCLASS" || Span.Name == "UINTERFACE") {
+    for (const SpecUse &U : Uses) {
+      if (U.Canon == "DependsOn")
+        Err("The dependsOn specifier is deprecated. Please use #include "
+            "\"ClassHeaderFilename.h\" instead.",
+            U.NameBegin, U.NameEnd);
+      else if (Span.Name == "UCLASS" &&
+               (U.Canon == "MatchedSerializers" || U.Canon == "Interface") &&
+               !FileName.ends_with("NoExportTypes.h"))
+        Err("The '" + U.Written.str() +
+                "' class specifier is only valid in the NoExportTypes.h file",
+            U.NameBegin, U.NameEnd);
+    }
+  }
 }
 
 } // namespace
@@ -907,36 +1103,9 @@ std::vector<Diag>
 ueSpecifierDiagnostics(llvm::StringRef Contents, llvm::StringRef FileName) {
   std::vector<Diag> Out;
   std::string Masked = maskNonCode(Contents);
-  for (const MacroSpan &Span : findSpecifierMacros(Masked)) {
-    for (const SpecName &SN : topLevelSpecNames(Masked, Span)) {
-      if (findSpecEntry(Span.Name, SN.Name))
-        continue;
-      Diag D;
-      D.Source = Diag::Clangd;
-      D.Severity = DiagnosticsEngine::Error;
-      D.InsideMainFile = true;
-      D.File = FileName.str();
-      D.AbsFile = FileName.str();
-      D.Message = std::string("unknown UE specifier '") + SN.Name.str() +
-                  "' in " + Span.Name.str() + "()";
-      D.Range = {offsetToPosition(Contents, SN.Begin),
-                 offsetToPosition(Contents, SN.End)};
-      // UE specifiers are case-sensitive; the most common typo is wrong
-      // casing, so offer a fix-it when the name matches ignoring case.
-      std::string Low = SN.Name.lower();
-      for (const SpecEntry &Cand : specTableFor(Span.Name, false)) {
-        if (llvm::StringRef(Cand.Name).lower() == Low &&
-            SN.Name != Cand.Name) {
-          Fix F;
-          F.Message = std::string("replace with '") + Cand.Name + "'";
-          F.Edits.push_back(TextEdit{D.Range, Cand.Name});
-          D.Fixes.push_back(std::move(F));
-          break;
-        }
-      }
-      Out.push_back(std::move(D));
-    }
-  }
+  auto Spans = findSpecifierMacros(Masked);
+  for (const MacroSpan &Span : Spans)
+    validateMacroUse(Contents, FileName, Span, Masked, Spans, Out);
   return Out;
 }
 
