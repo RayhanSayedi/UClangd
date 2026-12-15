@@ -952,8 +952,20 @@ void ClangdServer::outgoingCalls(
 }
 
 void ClangdServer::onFileEvent(const DidChangeWatchedFilesParams &Params) {
-  // FIXME: Do nothing for now. This will be used for indexing and potentially
-  // invalidating other caches.
+  // Surgically invalidate TUs whose preamble includes a changed file. Each
+  // ASTWorker records its preamble's include set, so we can reparse only
+  // affected files — e.g. after UHT regenerates .generated.h headers —
+  // instead of requiring a full server restart. Files without a tracked
+  // dependency are untouched; the preamble compat check in
+  // isPreambleCompatible() does the actual staleness verification.
+  llvm::SmallVector<llvm::StringRef, 16> Changed;
+  Changed.reserve(Params.changes.size());
+  for (const auto &E : Params.changes)
+    Changed.push_back(E.uri.file());
+  for (const Path &File : WorkScheduler->filesDependingOn(Changed))
+    if (auto Draft = DraftMgr.getDraft(File))
+      addDocument(File, *Draft->Contents, Draft->Version,
+                  WantDiagnostics::Auto);
 }
 
 void ClangdServer::workspaceSymbols(

@@ -51,6 +51,7 @@
 #include "Compiler.h"
 #include "Config.h"
 #include "Diagnostics.h"
+#include "FS.h"
 #include "GlobalCompilationDatabase.h"
 #include "ParsedAST.h"
 #include "Preamble.h"
@@ -88,6 +89,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <set>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -647,6 +649,10 @@ public:
   /// Returns compile command from the current file inputs.
   tooling::CompileCommand getCurrentCompileCommand() const;
 
+  /// Whether the current preamble includes \p File. Used to answer
+  /// TUScheduler::filesDependingOn for file-event invalidation.
+  bool includesFile(llvm::StringRef File) const;
+
   /// Wait for the first build of preamble to finish. Preamble itself can be
   /// accessed via getPossiblyStalePreamble(). Note that this function will
   /// return after an unsuccessful build of the preamble too, i.e. result of
@@ -748,6 +754,10 @@ private:
   /// std::nullopt means no builds yet, null means there was an error while
   /// building. Only written by ASTWorker's thread.
   std::optional<std::shared_ptr<const PreambleData>> LatestPreamble;
+  /// Normalized paths of files included by the current preamble.
+  /// Used by filesDependingOn() for workspace/didChangeWatchedFiles
+  /// invalidation (e.g. UHT regenerating .generated.h headers).
+  std::set<std::string> PreambleDeps; /* GUARDED_BY(Mutex) */
   std::deque<Request> PreambleRequests; /* GUARDED_BY(Mutex) */
   /// Signaled whenever LatestPreamble changes state or there's a new
   /// PreambleRequest.
@@ -1126,6 +1136,10 @@ void ASTWorker::updatePreamble(std::unique_ptr<CompilerInvocation> CI,
         std::swap(*LatestPreamble, Preamble);
       else
         LatestPreamble = std::move(Preamble);
+      PreambleDeps.clear();
+      if (LatestPreamble && *LatestPreamble)
+        for (const std::string &H : (*LatestPreamble)->Includes.allHeaders())
+          PreambleDeps.insert(removeDots(H));
     }
     // Notify anyone waiting for a preamble.
     PreambleCV.notify_all();
@@ -1284,6 +1298,11 @@ void ASTWorker::waitForFirstPreamble() const {
 tooling::CompileCommand ASTWorker::getCurrentCompileCommand() const {
   std::unique_lock<std::mutex> Lock(Mutex);
   return FileInputs.CompileCommand;
+}
+
+bool ASTWorker::includesFile(llvm::StringRef File) const {
+  std::lock_guard<std::mutex> Lock(Mutex);
+  return PreambleDeps.count(removeDots(File)) != 0;
 }
 
 TUScheduler::FileStats ASTWorker::stats() const {
@@ -1829,6 +1848,22 @@ std::vector<Path> TUScheduler::getFilesWithCachedAST() const {
     if (!PathAndFile.second->Worker->isASTCached())
       continue;
     Result.push_back(std::string(PathAndFile.first()));
+  }
+  return Result;
+}
+
+std::vector<Path>
+TUScheduler::filesDependingOn(llvm::ArrayRef<llvm::StringRef> ChangedFiles) const {
+  std::vector<Path> Result;
+  if (ChangedFiles.empty())
+    return Result;
+  for (auto &&PathAndFile : Files) {
+    auto &Worker = PathAndFile.second->Worker;
+    for (llvm::StringRef Changed : ChangedFiles)
+      if (Worker->includesFile(Changed)) {
+        Result.push_back(std::string(PathAndFile.first()));
+        break;
+      }
   }
   return Result;
 }

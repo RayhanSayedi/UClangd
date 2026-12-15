@@ -260,6 +260,12 @@ public:
   /// contain files that currently run something over their AST.
   std::vector<Path> getFilesWithCachedAST() const;
 
+  /// Returns tracked files whose current preamble includes any of
+  /// \p ChangedFiles (matched by normalized include path). Used to
+  /// invalidate TUs after external changes such as UHT regenerating
+  /// .generated.h headers — see ClangdServer::onFileEvent.
+  std::vector<Path> filesDependingOn(llvm::ArrayRef<llvm::StringRef> ChangedFiles) const;
+
   /// Schedule an update for \p File.
   /// The compile command in \p Inputs is ignored; worker queries CDB to get
   /// the actual compile command.
