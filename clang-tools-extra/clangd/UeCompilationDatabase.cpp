@@ -340,7 +340,14 @@ cleanRspArgs(const std::vector<std::string> &Raw, StringRef EngineSourceDir) {
       if (I >= Raw.size())
         break;
       std::string Pch = absolutize(Raw[I], EngineSourceDir);
-      if (Pch.size() > 4 && Pch.substr(Pch.size() - 4) == ".gch") {
+      if (const char *Env = ::getenv("UCLANGD_UE_PCH");
+          Env && *Env == '1' && llvm::sys::fs::exists(Pch)) {
+        // E5 experiment: let clang consume UBT's .gch directly. Only safe
+        // when the PCH was built by a matching clang + identical flags;
+        // clang hard-errors on mismatch (no fallback), so gate it.
+        Out.push_back("-include-pch");
+        Out.push_back(Pch);
+      } else if (Pch.size() > 4 && Pch.substr(Pch.size() - 4) == ".gch") {
         std::string Src = Pch.substr(0, Pch.size() - 4);
         if (llvm::sys::fs::exists(Src)) {
           Out.push_back("-include");
