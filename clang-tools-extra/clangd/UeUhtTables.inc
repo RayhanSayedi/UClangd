@@ -4,27 +4,6 @@
 // hand — regenerate from the engine source when upgrading UE versions.
 //===----------------------------------------------------------------------===//
 
-static const UhtSpec kUhtDefault[] = {
-    {"BlueprintInternalUseOnly", UhtVal::None, ""},
-    {"BlueprintInternalUseOnlyHierarchical", UhtVal::None, ""},
-    {"BlueprintType", UhtVal::None, "Class can be used as a variable type in Blueprints."},
-    {"Blueprintable", UhtVal::None, "Class can be subclassed in Blueprints."},
-    {"CallInEditor", UhtVal::None, "Function can be invoked from the editor (details panel button)."},
-    {"Category", UhtVal::Str, "Blueprint palette category (e.g. Category=\\\"Combat\\\")."},
-    {"DisplayName", UhtVal::Str, "Human-readable display name in the editor."},
-    {"DocumentationPolicy", UhtVal::Str, ""},
-    {"EarlyAccessPreview", UhtVal::None, ""},
-    {"Experimental", UhtVal::None, ""},
-    {"FriendlyName", UhtVal::Str, ""},
-    {"Meta", UhtVal::KVList, "Additional key=value metadata consumed by UHT."},
-    {"NotBlueprintType", UhtVal::None, "Class cannot be used as a Blueprint variable type."},
-    {"NotBlueprintable", UhtVal::None, "Class cannot be subclassed in Blueprints (default)."},
-    {"SparseClassDataType", UhtVal::Str, ""},
-    {"StateStreamDynamicState", UhtVal::None, ""},
-    {"StateStreamHandle", UhtVal::None, ""},
-    {"StateStreamStaticState", UhtVal::None, ""},
-};
-
 static const UhtSpec kUhtClass[] = {
     {"Abstract", UhtVal::None, "Class is abstract — cannot be instantiated directly."},
     {"AdvancedClassDisplay", UhtVal::None, ""},
@@ -76,11 +55,25 @@ static const UhtSpec kUhtClass[] = {
     {"Within", UhtVal::SingleStr, "Restricts valid outer objects for instances of this class."},
 };
 
-static const UhtSpec kUhtInterface[] = {
-    {"ConversionRoot", UhtVal::None, ""},
-    {"DependsOn", UhtVal::None, ""},
-    {"MinimalAPI", UhtVal::None, "Only exports symbols required by generated code."},
-    {"Verse", UhtVal::OptEqKVList, ""},
+static const UhtSpec kUhtDefault[] = {
+    {"BlueprintInternalUseOnly", UhtVal::None, ""},
+    {"BlueprintInternalUseOnlyHierarchical", UhtVal::None, ""},
+    {"BlueprintType", UhtVal::None, "Class can be used as a variable type in Blueprints."},
+    {"Blueprintable", UhtVal::None, "Class can be subclassed in Blueprints."},
+    {"CallInEditor", UhtVal::None, "Function can be invoked from the editor (details panel button)."},
+    {"Category", UhtVal::Str, "Blueprint palette category (e.g. Category=\\\"Combat\\\")."},
+    {"DisplayName", UhtVal::Str, "Human-readable display name in the editor."},
+    {"DocumentationPolicy", UhtVal::Str, ""},
+    {"EarlyAccessPreview", UhtVal::None, ""},
+    {"Experimental", UhtVal::None, ""},
+    {"FriendlyName", UhtVal::Str, ""},
+    {"Meta", UhtVal::KVList, "Additional key=value metadata consumed by UHT."},
+    {"NotBlueprintType", UhtVal::None, "Class cannot be used as a Blueprint variable type."},
+    {"NotBlueprintable", UhtVal::None, "Class cannot be subclassed in Blueprints (default)."},
+    {"SparseClassDataType", UhtVal::Str, ""},
+    {"StateStreamDynamicState", UhtVal::None, ""},
+    {"StateStreamHandle", UhtVal::None, ""},
+    {"StateStreamStaticState", UhtVal::None, ""},
 };
 
 static const UhtSpec kUhtEnum[] = {
@@ -112,6 +105,13 @@ static const UhtSpec kUhtFunction[] = {
     {"Unreliable", UhtVal::None, "RPC may be dropped under network pressure."},
     {"Verse", UhtVal::OptEqKVList, ""},
     {"WithValidation", UhtVal::StrList, "Server RPC validates parameters via a *_Validate function."},
+};
+
+static const UhtSpec kUhtInterface[] = {
+    {"ConversionRoot", UhtVal::None, ""},
+    {"DependsOn", UhtVal::None, ""},
+    {"MinimalAPI", UhtVal::None, "Only exports symbols required by generated code."},
+    {"Verse", UhtVal::OptEqKVList, ""},
 };
 
 static const UhtSpec kUhtScriptStruct[] = {
