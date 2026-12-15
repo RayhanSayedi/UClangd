@@ -22,6 +22,7 @@
 #include "SemanticSelection.h"
 #include "SourceCode.h"
 #include "TUScheduler.h"
+#include "UeSpecifiers.h"
 #include "XRefs.h"
 #include "clang-include-cleaner/Record.h"
 #include "index/FileIndex.h"
@@ -455,6 +456,23 @@ void ClangdServer::codeComplete(PathRef File, Position Pos,
     CodeCompleteOpts.MainFileSignals = IP->Signals;
     CodeCompleteOpts.AllScopes = Config::current().Completion.AllScopes;
     CodeCompleteOpts.ArgumentLists = Config::current().Completion.ArgumentLists;
+    // UE reflection specifier macros (UCLASS/UPROPERTY/...) take arguments
+    // the C++ AST cannot see — the macros expand to nothing. Intercept
+    // completion inside their argument lists with UE-aware items instead
+    // of running the (empty) AST completion.
+    if (auto UeCtx = detectUeSpecifierContext(IP->Contents, Pos)) {
+      auto UeItems = ueSpecifierCompletions(*UeCtx);
+      if (!UeItems.empty()) {
+        CodeCompleteResult Result;
+        Result.Completions = std::move(UeItems);
+        Result.CompletionRange = Range{
+            offsetToPosition(IP->Contents, UeCtx->TokenBegin),
+            offsetToPosition(IP->Contents, UeCtx->TokenEnd)};
+        Result.RanParser = false;
+        return CB(std::move(Result));
+      }
+    }
+
     // FIXME(ibiryukov): even if Preamble is non-null, we may want to check
     // both the old and the new version in case only one of them matches.
     CodeCompleteResult Result = clangd::codeComplete(
@@ -836,6 +854,15 @@ void ClangdServer::findHover(PathRef File, Position Pos,
                  this](llvm::Expected<InputsAndAST> InpAST) mutable {
     if (!InpAST)
       return CB(InpAST.takeError());
+    // UE specifier names inside UCLASS(...)/UPROPERTY(...) etc. have no AST
+    // presence — serve their documentation from the specifier tables.
+    if (auto Doc = ueSpecifierDocumentation(InpAST->Inputs.Contents, Pos)) {
+      HoverInfo Info;
+      Info.Name = "UE specifier";
+      Info.Provider = "uclangd";
+      Info.Documentation = std::move(*Doc);
+      return CB(std::move(Info));
+    }
     format::FormatStyle Style = getFormatStyleForFile(
         File, InpAST->Inputs.Contents, *InpAST->Inputs.TFS, false);
     CB(clangd::getHover(InpAST->AST, Pos, std::move(Style), Index));
