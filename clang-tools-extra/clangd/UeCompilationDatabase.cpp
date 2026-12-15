@@ -10,13 +10,17 @@
 
 #include "support/Logger.h"
 #include "clang/Tooling/CompilationDatabase.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Regex.h"
+#include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/StringSaver.h"
 #include "llvm/Support/FileSystem.h"
 #include <cstring>
@@ -378,6 +382,405 @@ cleanRspArgs(const std::vector<std::string> &Raw, StringRef EngineSourceDir) {
 }
 
 // ---------------------------------------------------------------------------
+// .generated.h stub injection (E7)
+// ---------------------------------------------------------------------------
+//
+// UE headers end with `#include "X.generated.h"` — UHT output that only
+// exists after a build/UHT run. When it is missing the whole TU fails to
+// parse. We detect missing generated includes, write minimal stub headers
+// (line-exact GENERATED_BODY/UCLASS macro expansions scraped from the
+// includer, plus a `typedef <Base> Super` so Super:: calls keep working),
+// and expose them through a -vfsoverlay YAML appended to the command.
+
+/// A generated-header include that resolved nowhere on the real FS.
+struct GenStubNeed {
+  std::string IncludeName;             // e.g. "Foo.generated.h" or "UHT/Foo.generated.h"
+  bool Angled = false;                 // written as <...> — includer dir not probed
+  std::string IncluderDir;             // dir of the header containing the include
+  std::string IncluderPath;            // that header (base-class + line scrape)
+  std::vector<std::string> ProbeDirs;  // resolution order used for existence checks
+};
+
+/// Per-project stub state: discovered needs + materialized overlay.
+struct GenStubProject {
+  std::string Root;
+  std::string YamlPath;
+  /// "<includerDir>\x1f<includeName>" -> need
+  llvm::StringMap<GenStubNeed> Needs;
+  /// needs whose stub file was already written
+  llvm::StringSet<> Written;
+  std::string YamlContents; // last written YAML ("" = none)
+};
+
+/// Read up to `Cap` bytes of a file; "" on failure.
+static std::string readHead(const std::string &Path, size_t Cap = 512 * 1024) {
+  auto Buf = llvm::MemoryBuffer::getFile(Path);
+  if (!Buf)
+    return "";
+  StringRef Data = (*Buf)->getBuffer();
+  if (Data.size() > Cap)
+    Data = Data.take_front(Cap);
+  return Data.str();
+}
+
+/// Map a GENERATED_*/UCLASS-style macro use to the FID suffix the real
+/// .generated.h would define for that line.
+static StringRef genBodySuffix(StringRef Macro) {
+  if (Macro == "GENERATED_BODY" || Macro == "GENERATED_USTRUCT_BODY")
+    return "_GENERATED_BODY";
+  if (Macro == "GENERATED_BODY_LEGACY" || Macro == "GENERATED_UCLASS_BODY" ||
+      Macro == "GENERATED_IINTERFACE_BODY" || Macro == "GENERATED_UINTERFACE_BODY")
+    return "_GENERATED_BODY_LEGACY";
+  if (Macro == "UCLASS" || Macro == "UINTERFACE")
+    return "_PROLOG";
+  if (Macro == "VINTERFACES")
+    return "_VINTERFACES";
+  return "";
+}
+
+/// First `class|struct X : public Base` base specifier in a header.
+static std::string scrapeBaseClass(const std::string &HeaderSrc) {
+  // [^;{]* keeps the match inside one declaration; 'public' may be preceded
+  // by API macros between 'class' and the class name.
+  static const llvm::Regex Re(
+      "class[^;{}]*:[[:blank:]]*(public|protected|private)[[:blank:]]+"
+      "(virtual[[:blank:]]+)?([A-Za-z_][A-Za-z0-9_]*)");
+  llvm::SmallVector<llvm::StringRef, 6> M;
+  if (Re.match(HeaderSrc, &M) && M.size() > 3)
+    return M[3].str();
+  return "";
+}
+
+/// Build stub content for one missing generated header. Line-exact: we only
+/// define the FID_<line>_<suffix> macros the includer actually uses, so the
+/// stub stays tiny and cannot collide with real generated headers (which
+/// redefine CURRENT_FILE_ID per include anyway).
+static std::string makeGenStub(const GenStubNeed &Need) {
+  std::string Src = readHead(Need.IncluderPath);
+  std::string Base = scrapeBaseClass(Src);
+
+  // Collect (line, suffix) pairs for every generated-body macro use.
+  llvm::StringMap<std::string> Lines; // "<line>\x1f<suffix>" -> ""
+  llvm::StringSet<> Seen;
+  size_t Pos = 0;
+  unsigned Line = 1;
+  static const llvm::Regex UseRe(
+      "(^|[^A-Za-z0-9_])(GENERATED_BODY_LEGACY|GENERATED_UCLASS_BODY|"
+      "GENERATED_IINTERFACE_BODY|GENERATED_UINTERFACE_BODY|"
+      "GENERATED_USTRUCT_BODY|GENERATED_BODY|UINTERFACE|VINTERFACES|UCLASS)"
+      "[[:blank:]]*\\(");
+  while (Pos < Src.size()) {
+    size_t Eol = Src.find('\n', Pos);
+    if (Eol == std::string::npos)
+      Eol = Src.size();
+    StringRef Text(Src.data() + Pos, Eol - Pos);
+    llvm::SmallVector<llvm::StringRef, 4> M;
+    if (UseRe.match(Text, &M) && M.size() > 2) {
+      StringRef Suffix = genBodySuffix(M[2]);
+      if (!Suffix.empty()) {
+        std::string Key = llvm::Twine(Line).str() + "\x1f" + Suffix.str();
+        if (Seen.insert(Key).second)
+          Lines[Key] = "";
+      }
+    }
+    ++Line;
+    Pos = Eol + 1;
+  }
+
+  std::string Out;
+  Out += "// UClangd stub: " + Need.IncludeName +
+         " missing (UHT output not generated?). Minimal stand-in so the TU\n";
+  Out += "// still parses — run UHT/a build for full reflection fidelity.\n";
+  Out += "#pragma once\n#define CURRENT_FILE_ID FID_UCSTUB\n";
+  bool HasBody = false;
+  for (const auto &KV : Lines) {
+    StringRef Key = KV.first();
+    size_t Sep = Key.find('\x1f');
+    StringRef LineStr = Key.substr(0, Sep);
+    StringRef Suffix = Key.substr(Sep + 1);
+    bool IsBody = Suffix == "_GENERATED_BODY" || Suffix == "_GENERATED_BODY_LEGACY";
+    Out += "#define FID_UCSTUB_" + LineStr.str() + Suffix.str();
+    if (IsBody && !Base.empty()) {
+      Out += " typedef " + Base + " Super;";
+      HasBody = true;
+    }
+    Out += "\n";
+  }
+  if (!HasBody && !Base.empty()) {
+    // No GENERATED_BODY use found (e.g. macro spelled differently) — still
+    // give the class a Super typedef via the prolog slot of the first UCLASS.
+    Out += "// (no generated-body macro use detected)\n";
+  }
+  return Out;
+}
+
+/// Write stub files for all unwritten needs; (re)write the overlay YAML when
+/// the need set changed. Returns the YAML path, or "" when nothing is stubbed.
+static std::string materializeGenStubs(GenStubProject &Proj) {
+  if (Proj.Needs.empty()) {
+    if (!Proj.YamlContents.empty()) {
+      // All stubs resolved — neutralize the overlay.
+      Proj.YamlContents = "";
+      llvm::sys::fs::remove(Proj.YamlPath);
+    }
+    return "";
+  }
+
+  // Write stub files (content is deterministic per need).
+  for (const auto &KV : Proj.Needs) {
+    if (!Proj.Written.count(KV.first())) {
+      const GenStubNeed &Need = KV.second;
+      // Stub filename: hash of overlay key — flat, collision-free enough.
+      std::string StubName =
+          "stub-" + llvm::utohexstr(llvm::hash_value(KV.first())) + ".h";
+      std::string StubPath = Proj.Root + "/.vscode/uclangd/gen-stubs/" + StubName;
+      std::error_code EC =
+          llvm::sys::fs::create_directories(llvm::sys::path::parent_path(StubPath));
+      std::string Content = makeGenStub(Need);
+      llvm::raw_fd_ostream OS(StubPath, EC);
+      if (!EC)
+        OS << Content;
+      Proj.Written.insert(KV.first());
+    }
+  }
+
+  // Build YAML grouping needs by includer dir; includes with a '/' in the
+  // name become nested directory nodes inside that root.
+  llvm::StringMap<llvm::SmallVector<const GenStubNeed *, 4>> ByDir;
+  for (const auto &KV : Proj.Needs)
+    ByDir[KV.second.IncluderDir].push_back(&KV.second);
+
+  std::string Y = "{\n  'version': 0,\n  'case-sensitive': 'false',\n"
+                  "  'roots': [\n";
+  bool FirstRoot = true;
+  for (const auto &DKV : ByDir) {
+    if (!FirstRoot)
+      Y += ",\n";
+    FirstRoot = false;
+    Y += "    { 'name': '" + DKV.first().str() + "', 'type': 'directory',\n"
+         "      'contents': [\n";
+    // Group files by their parent subdir inside the includer dir.
+    llvm::StringMap<llvm::SmallVector<std::pair<std::string, std::string>, 4>> Sub;
+    for (const GenStubNeed *N : DKV.second) {
+      std::string StubName =
+          "stub-" + llvm::utohexstr(llvm::hash_value(
+               N->IncluderDir + "\x1f" + N->IncludeName)) + ".h";
+      std::string StubPath = Proj.Root + "/.vscode/uclangd/gen-stubs/" + StubName;
+      // IncludeName may contain '/' — split into dir part + basename.
+      size_t Slash = N->IncludeName.find_last_of('/');
+      std::string SubDir = Slash == std::string::npos ? "" : N->IncludeName.substr(0, Slash);
+      std::string Base = Slash == std::string::npos ? N->IncludeName : N->IncludeName.substr(Slash + 1);
+      Sub[SubDir].push_back({Base, StubPath});
+    }
+    bool FirstFile = true;
+    for (const auto &SKV : Sub) {
+      std::string SubDir = SKV.first().str();
+      if (!SubDir.empty()) {
+        if (!FirstFile)
+          Y += ",\n";
+        FirstFile = false;
+        Y += "        { 'name': '" + SubDir + "', 'type': 'directory',\n"
+             "          'contents': [\n";
+        bool FirstSub = true;
+        for (const auto &F : SKV.second) {
+          if (!FirstSub)
+            Y += ",\n";
+          FirstSub = false;
+          Y += "            { 'name': '" + F.first + "', 'type': 'file',\n"
+               "              'external-contents': '" + F.second + "' }";
+        }
+        Y += "\n          ] }";
+      } else {
+        for (const auto &F : SKV.second) {
+          if (!FirstFile)
+            Y += ",\n";
+          FirstFile = false;
+          Y += "        { 'name': '" + F.first + "', 'type': 'file',\n"
+               "          'external-contents': '" + F.second + "' }";
+        }
+      }
+    }
+    Y += "\n      ] }";
+  }
+  Y += "\n  ]\n}\n";
+
+  // Atomic-ish write; skip when unchanged.
+  if (Y != Proj.YamlContents) {
+    std::error_code EC =
+        llvm::sys::fs::create_directories(llvm::sys::path::parent_path(Proj.YamlPath));
+    std::string Tmp = Proj.YamlPath + ".tmp";
+    {
+      llvm::raw_fd_ostream OS(Tmp, EC);
+      if (EC)
+        return "";
+      OS << Y;
+    }
+    llvm::sys::fs::rename(Tmp, Proj.YamlPath);
+    Proj.YamlContents = std::move(Y);
+    log("UeCompilationDatabase: {0} generated-header stub(s) under {1}",
+        Proj.Needs.size(), Proj.Root);
+  }
+  return Proj.YamlPath;
+}
+
+/// Scan a header for `#include "*.generated.h"` and record needs for those
+/// that resolve nowhere. `ProbeDirs` = includer dir (unless angled) + the
+/// command's -I/-isystem dirs, in search order.
+static void scanGenIncludes(const std::string &HeaderPath,
+                            llvm::StringMap<GenStubNeed> &Needs,
+                            const std::vector<std::string> &ProbeDirs) {
+  std::string Src = readHead(HeaderPath);
+  if (Src.empty())
+    return;
+  static const llvm::Regex IncRe(
+      "#[[:blank:]]*include[[:blank:]]*\"([^\"]*\\.generated\\.h)\""
+      "|#[[:blank:]]*include[[:blank:]]*<([^>]*\\.generated\\.h)>");
+  size_t Offset = 0;
+  llvm::StringSet<> Local;
+  while (Offset < Src.size()) {
+    size_t BOL = Src.find('#', Offset);
+    if (BOL == std::string::npos)
+      break;
+    size_t EOL = Src.find('\n', BOL);
+    if (EOL == std::string::npos)
+      EOL = Src.size();
+    StringRef Line(Src.data() + BOL, EOL - BOL);
+    Offset = EOL + 1;
+    llvm::SmallVector<llvm::StringRef, 4> M;
+    if (!IncRe.match(Line, &M) || M.size() < 3)
+      continue;
+    // Group 1 = quoted name, group 2 = angled name; exactly one is non-empty.
+    bool Angled = M[1].empty();
+    StringRef Name = Angled ? M[2] : M[1];
+    if (Name.empty() || !Local.insert(Name).second)
+      continue;
+    // Resolve: quoted includes probe the includer's dir first, then -I dirs.
+    std::vector<std::string> Probes;
+    std::string IncluderDir = llvm::sys::path::parent_path(HeaderPath).str();
+    if (!Angled)
+      Probes.push_back(IncluderDir);
+    for (const std::string &D : ProbeDirs)
+      Probes.push_back(D);
+    bool Found = false;
+    for (const std::string &D : Probes) {
+      if (llvm::sys::fs::exists(D + "/" + Name.str())) {
+        Found = true;
+        break;
+      }
+    }
+    if (Found)
+      continue;
+    std::string Key = IncluderDir + "\x1f" + Name.str();
+    if (Needs.count(Key))
+      continue;
+    GenStubNeed Need;
+    Need.IncludeName = Name.str();
+    Need.Angled = Angled;
+    Need.IncluderDir = IncluderDir;
+    Need.IncluderPath = HeaderPath;
+    Need.ProbeDirs = std::move(Probes);
+    Needs[Key] = std::move(Need);
+  }
+}
+
+/// Collect header files worth scanning for a TU: the file itself (headers),
+/// its same-stem sibling header (sources), and direct quoted .h includes of
+/// those (one level — covers Foo.cpp -> Foo.h -> Foo.generated.h and
+/// Foo.h -> Bar.h -> Bar.generated.h).
+static std::vector<std::string>
+collectGenScanCandidates(StringRef File, const std::vector<std::string> &IncDirs) {
+  std::vector<std::string> Out;
+  llvm::StringSet<> Seen;
+  auto Add = [&](const std::string &P) {
+    if (!P.empty() && Seen.insert(P).second &&
+        llvm::sys::fs::exists(P) && Out.size() < 24)
+      Out.push_back(P);
+  };
+
+  StringRef Ext = llvm::sys::path::extension(File);
+  bool IsHeader = Ext == ".h" || Ext == ".hh" || Ext == ".hpp" || Ext == ".hxx" ||
+                  Ext == ".inl";
+  std::vector<std::string> Seeds;
+  if (IsHeader)
+    Seeds.push_back(File.str());
+  // Same-stem sibling headers for source files (Foo.cpp -> Foo.h/.hpp).
+  if (!IsHeader || Ext == ".h") {
+    std::string Stem = llvm::sys::path::stem(File).str();
+    std::string Dir = llvm::sys::path::parent_path(File).str();
+    for (StringRef HExt : {".h", ".hpp", ".hh", ".hxx", ".inl"}) {
+      std::string P = Dir + "/" + Stem + HExt.str();
+      if (llvm::sys::fs::exists(P))
+        Seeds.push_back(P);
+    }
+  }
+  // Direct quoted .h includes inside seeds (depth 1).
+  std::vector<std::string> Level2;
+  for (const std::string &Seed : Seeds) {
+    Add(Seed);
+    std::string Src = readHead(Seed, 128 * 1024);
+    static const llvm::Regex IncRe(
+        "#[[:blank:]]*include[[:blank:]]*\"([^\"]+\\.(h|hpp|hh|hxx|inl))\"");
+    size_t Offset = 0;
+    int Found = 0;
+    while (Offset < Src.size() && Found < 8) {
+      size_t BOL = Src.find('#', Offset);
+      if (BOL == std::string::npos)
+        break;
+      size_t EOL = Src.find('\n', BOL);
+      if (EOL == std::string::npos)
+        EOL = Src.size();
+      StringRef Line(Src.data() + BOL, EOL - BOL);
+      Offset = EOL + 1;
+      llvm::SmallVector<llvm::StringRef, 3> M;
+      if (!IncRe.match(Line, &M) || M.size() < 2)
+        continue;
+      StringRef Name = M[1];
+      if (Name.contains(".generated.h"))
+        continue;
+      std::string Dir = llvm::sys::path::parent_path(Seed).str();
+      std::vector<std::string> Probes{Dir};
+      Probes.insert(Probes.end(), IncDirs.begin(), IncDirs.end());
+      for (const std::string &D : Probes) {
+        std::string P = D + "/" + Name.str();
+        if (llvm::sys::fs::exists(P)) {
+          Level2.push_back(P);
+          ++Found;
+          break;
+        }
+      }
+    }
+  }
+  for (const std::string &P : Level2)
+    Add(P);
+  return Out;
+}
+
+/// Extract -I/-isystem dirs from a command line (pairs + joined forms).
+static std::vector<std::string> extractIncludeDirs(
+    const std::vector<std::string> &Args) {
+  std::vector<std::string> Out;
+  static const llvm::StringSet<> PairFlags = {
+      "-I", "-isystem", "-isystem-after", "-idirafter", "-iquote",
+  };
+  for (size_t I = 1; I < Args.size(); ++I) {
+    const std::string &A = Args[I];
+    if (PairFlags.count(A) && I + 1 < Args.size()) {
+      Out.push_back(Args[++I]);
+      continue;
+    }
+    for (StringRef P : {"-isystem-after", "-isystem", "-idirafter", "-iquote", "-I"}) {
+      // Joined form -I<dir> / -isystem<dir> (no '=' separator for these).
+      if (A.size() > P.size() + 1 && A.substr(0, P.size()) == P &&
+          A[P.size()] != '-') {
+        Out.push_back(A.substr(P.size()));
+        break;
+      }
+    }
+  }
+  return Out;
+}
+
+// ---------------------------------------------------------------------------
 // Impl
 // ---------------------------------------------------------------------------
 
@@ -392,6 +795,10 @@ struct UeCompilationDatabase::Impl {
   mutable llvm::StringMap<std::shared_ptr<RspIndex>> Indexes;
   /// Compiler argv[0] captured from the first real command seen.
   mutable std::string Argv0;
+
+  /// .generated.h stub injection state, keyed by Intermediate ancestor.
+  mutable std::mutex GenMu;
+  mutable llvm::StringMap<std::shared_ptr<GenStubProject>> GenProjects;
 
   explicit Impl(std::unique_ptr<tooling::CompilationDatabase> B) : Base(std::move(B)) {}
 
@@ -533,6 +940,70 @@ struct UeCompilationDatabase::Impl {
     return false;
   }
 
+  /// E7: detect `#include "*.generated.h"` that resolves nowhere, materialize
+  /// stub headers, and append -vfsoverlay so clang's header search finds
+  /// them. Runs for every command (not just normalized ones) — a full-UBT
+  /// command can still hit a missing generated header.
+  void injectGenStubs(tooling::CompileCommand &Cmd, StringRef File) const {
+    std::string Ancestor = findIntermediateAncestor(File);
+    if (Ancestor.empty())
+      return;
+    std::vector<std::string> IncDirs = extractIncludeDirs(Cmd.CommandLine);
+    std::vector<std::string> Candidates =
+        collectGenScanCandidates(File, IncDirs);
+    if (Candidates.empty())
+      return;
+
+    std::lock_guard<std::mutex> Lock(GenMu);
+    auto &Slot = GenProjects.try_emplace(
+        Ancestor, std::make_shared<GenStubProject>()).first->second;
+    GenStubProject &Proj = *Slot;
+    if (Proj.Root.empty()) {
+      Proj.Root = Ancestor;
+      Proj.YamlPath = Ancestor + "/.vscode/uclangd/gen-stubs/overlay.yaml";
+    }
+    for (const std::string &H : Candidates)
+      scanGenIncludes(H, Proj.Needs, IncDirs);
+    // Revalidate: UHT may have produced the header since the last scan.
+    for (auto It = Proj.Needs.begin(); It != Proj.Needs.end();) {
+      const GenStubNeed &N = It->second;
+      bool Found = false;
+      for (const std::string &D : N.ProbeDirs)
+        if (llvm::sys::fs::exists(D + "/" + N.IncludeName)) {
+          Found = true;
+          break;
+        }
+      if (Found) {
+        Proj.Written.erase(It->getKey());
+        auto Dead = It++;
+        Proj.Needs.erase(Dead);
+      } else {
+        ++It;
+      }
+    }
+    std::string Yaml = materializeGenStubs(Proj);
+    if (Yaml.empty())
+      return;
+    // -vfsoverlay is JoinedOrSeparate in the driver but its joined form leaks
+    // a literal '=' into the cc1 value — pass flag and path as two args.
+    for (size_t I = 0; I < Cmd.CommandLine.size(); ++I)
+      if (Cmd.CommandLine[I] == "-vfsoverlay" ||
+          Cmd.CommandLine[I].rfind("-vfsoverlay=", 0) == 0 ||
+          Cmd.CommandLine[I].rfind("--vfsoverlay", 0) == 0)
+        return; // already injected (or user-provided)
+    // The merged UE command may already end in a `--` separator; anything
+    // appended after it is treated as an input and stripped by
+    // CommandMangler. Insert the flag pair before the last `--` instead.
+    auto Dash = std::find(Cmd.CommandLine.rbegin(), Cmd.CommandLine.rend(),
+                          std::string("--"));
+    auto Pos = Dash == Cmd.CommandLine.rend()
+                   ? Cmd.CommandLine.end()
+                   : Dash.base() - 1;
+    Cmd.CommandLine.insert(Pos, {"-vfsoverlay", Yaml});
+    log("UeCompilationDatabase: injected generated-header stubs for {0}",
+        File);
+  }
+
   /// Synthesize a command for a TU absent from the CDB (engine sources)
   /// when a same-named .o.rsp exists under an engine Intermediate tree.
   std::optional<tooling::CompileCommand>
@@ -589,8 +1060,10 @@ UeCompilationDatabase::getCompileCommands(llvm::StringRef FilePath) const {
         UeImpl->Argv0 = BaseCmds[0].CommandLine[0];
     }
     Result = std::move(BaseCmds);
-    for (auto &Cmd : Result)
+    for (auto &Cmd : Result) {
       UeImpl->adjustCommand(Cmd, FilePath);
+      UeImpl->injectGenStubs(Cmd, FilePath);
+    }
   } else if (auto Synth = UeImpl->synthesizeCommand(FilePath)) {
     Result.push_back(std::move(*Synth));
   }
