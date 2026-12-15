@@ -744,6 +744,131 @@ bool isMulticastDelegateType(QualType T) {
   return false;
 }
 
+//===----------------------------------------------------------------------===//
+// Property-type classification (UHT PropertyCaps approximation)
+//===----------------------------------------------------------------------===//
+
+enum class UePropKind {
+  Unknown,   // can't tell — don't diagnose
+  NotObject, // scalar/enum/string/struct — definitely not a UObject
+  UObject,   // raw UObject-derived pointer/reference (incl. in containers)
+  UClass,    // UClass*/TSubclassOf — config OK, not instanced
+  SoftWeak,  // TSoftObjectPtr/TWeakObjectPtr — not instanced, config OK
+  Interface, // interface pointer — no config
+};
+
+bool cxxRecordDerivesFrom(const CXXRecordDecl *RD, llvm::StringRef Name,
+                          unsigned Depth = 0) {
+  if (!RD || Depth > 8)
+    return false;
+  if (RD->getName() == Name)
+    return true;
+  for (const CXXBaseSpecifier &B : RD->bases()) {
+    const auto *BRD = B.getType()->getAsCXXRecordDecl();
+    // Canonicalize through typedefs.
+    if (!BRD)
+      BRD = B.getType().getCanonicalType()->getAsCXXRecordDecl();
+    if (cxxRecordDerivesFrom(BRD, Name, Depth + 1))
+      return true;
+  }
+  return false;
+}
+
+/// Classify the ultimate value type of a UPROPERTY for the UHT
+/// CanBeInstanced/CanHaveConfig rules. Containers recurse into their
+/// element (TMap uses the value type), pointers/references are stripped.
+UePropKind classifyPropValueType(QualType T, unsigned Depth = 0) {
+  if (Depth > 6 || T.isNull())
+    return UePropKind::Unknown;
+  const Type *TP = T.getCanonicalType().getTypePtrOrNull();
+  if (!TP)
+    return UePropKind::Unknown;
+
+  if (TP->isPointerType() || TP->isReferenceType() ||
+      TP->isMemberPointerType())
+    return classifyPropValueType(TP->getPointeeType(), Depth + 1);
+  if (TP->isArrayType())
+    return classifyPropValueType(TP->getAsArrayTypeUnsafe()->getElementType(),
+                                 Depth + 1);
+  if (TP->isEnumeralType() || TP->isBuiltinType())
+    return UePropKind::NotObject;
+
+  const auto *RD = TP->getAsCXXRecordDecl();
+  if (!RD)
+    return UePropKind::Unknown;
+
+  // Class template specializations: containers and smart pointers.
+  if (const auto *CTSD = dyn_cast<ClassTemplateSpecializationDecl>(RD)) {
+    llvm::StringRef TN = CTSD->getSpecializedTemplate()->getName();
+    if (TN == "TArray" || TN == "TSet" || TN == "TInlineSet" ||
+        TN == "TSparseArray" || TN == "TChunkedArray" || TN == "TStaticArray") {
+      if (CTSD->getTemplateArgs().size() >= 1)
+        return classifyPropValueType(CTSD->getTemplateArgs()[0].getAsType(),
+                                     Depth + 1);
+      return UePropKind::Unknown;
+    }
+    if (TN == "TMap") {
+      if (CTSD->getTemplateArgs().size() >= 2)
+        return classifyPropValueType(CTSD->getTemplateArgs()[1].getAsType(),
+                                     Depth + 1);
+      return UePropKind::Unknown;
+    }
+    if (TN == "TObjectPtr") {
+      if (CTSD->getTemplateArgs().size() >= 1)
+        return classifyPropValueType(CTSD->getTemplateArgs()[0].getAsType(),
+                                     Depth + 1);
+      return UePropKind::Unknown;
+    }
+    if (TN == "TSoftObjectPtr" || TN == "TSoftClassPtr" || TN == "TWeakObjectPtr" ||
+        TN == "TPersistentObjectPtr")
+      return UePropKind::SoftWeak;
+    if (TN == "TSubclassOf")
+      return UePropKind::UClass;
+    if (TN == "TScriptInterface")
+      return UePropKind::Interface;
+    // Other templates (TOptional, custom) — be conservative.
+    return UePropKind::Unknown;
+  }
+
+  if (cxxRecordDerivesFrom(RD, "UClass"))
+    return UePropKind::UClass;
+  if (cxxRecordDerivesFrom(RD, "UObject"))
+    return UePropKind::UObject;
+  if (cxxRecordDerivesFrom(RD, "UInterface"))
+    return UePropKind::Interface;
+  return UePropKind::NotObject;
+}
+
+//===----------------------------------------------------------------------===//
+// Enclosing-type detection
+//===----------------------------------------------------------------------===//
+
+bool findTypeBody(llvm::StringRef Masked, const MacroSpan &Span,
+                  size_t &BodyBegin, size_t &BodyEnd);
+
+enum class UeEncKind { None, Class, Struct, Enum, Interface };
+
+/// Innermost UE type body containing Offset, if any.
+UeEncKind enclosingKind(const std::vector<MacroSpan> &Spans,
+                        llvm::StringRef Masked, size_t Offset) {
+  size_t Best = std::numeric_limits<size_t>::max();
+  UeEncKind Kind = UeEncKind::None;
+  for (const MacroSpan &T : Spans) {
+    size_t B, E;
+    if (!findTypeBody(Masked, T, B, E))
+      continue;
+    if (Offset > B && Offset < E && E - B < Best) {
+      Best = E - B;
+      Kind = T.Name == "UCLASS"   ? UeEncKind::Class
+             : T.Name == "USTRUCT" ? UeEncKind::Struct
+             : T.Name == "UENUM"   ? UeEncKind::Enum
+             : T.Name == "UINTERFACE" ? UeEncKind::Interface
+                                   : UeEncKind::None;
+    }
+  }
+  return Kind;
+}
+
 } // namespace
 
 std::optional<UeSpecifierContext>
@@ -956,21 +1081,13 @@ void validateMacroUse(
   const std::vector<UhtSpec> &Table = specsForMacro(Span.Name);
   std::vector<SpecUse> Uses = parseSpecUses(Masked, Span, Table);
 
-  // Enclosing type for UPROPERTY (struct-member rules): smallest type
-  // body containing the invocation decides.
-  bool InStruct = false;
-  if (Span.Name == "UPROPERTY") {
-    size_t Best = std::numeric_limits<size_t>::max();
-    for (const MacroSpan &T : AllSpans) {
-      size_t B, E;
-      if (!findTypeBody(Masked, T, B, E))
-        continue;
-      if (Span.OpenParen > B && Span.OpenParen < E && E - B < Best) {
-        Best = E - B;
-        InStruct = T.Name == "USTRUCT";
-      }
-    }
-  }
+  // Enclosing UE type for member-level rules (struct restrictions,
+  // interface rules, FieldNotify placement).
+  UeEncKind Enc = UeEncKind::None;
+  if (Span.Name == "UPROPERTY" || Span.Name == "UFUNCTION" ||
+      Span.Name == "UDELEGATE")
+    Enc = enclosingKind(AllSpans, Masked, Span.OpenParen);
+  bool InStruct = Enc == UeEncKind::Struct;
 
   auto Err = [&](llvm::StringRef Msg, size_t B, size_t E) {
     Out.push_back(makeSpecDiag(Contents, FileName, DiagnosticsEngine::Error,
@@ -1084,11 +1201,42 @@ void validateMacroUse(
         else if (U.Canon == "BlueprintGetter")
           Err("Cannot specify BlueprintGetter for a struct member.",
               U.NameBegin, U.NameEnd);
+        else if (isAny(U, {"DuplicateTransient", "TextExportTransient",
+                           "NonPIEDuplicateTransient"}))
+          Err("'" + U.Written.str() +
+                  "' specifier(s) are only allowed on class member variables",
+              U.NameBegin, U.NameEnd);
     } else {
       for (const SpecUse &U : Uses)
         if (U.Canon == "NotReplicated")
           Err("Only Struct members can be marked NotReplicated",
               U.NameBegin, U.NameEnd);
+    }
+    // FieldNotify properties are only valid on UClass members.
+    for (const SpecUse &U : Uses)
+      if (U.Canon == "FieldNotify" && Enc != UeEncKind::Class)
+        Err("FieldNotify property are only valid as UClass member variable.",
+            U.NameBegin, U.NameEnd);
+    // Category set but property not exposed to editor/Blueprints.
+    {
+      const SpecUse *Cat = nullptr;
+      bool Exposed = false;
+      for (const SpecUse &U : Uses) {
+        if (U.Canon == "Category")
+          Cat = &U;
+        if (isAny(U, {"EditAnywhere", "EditInstanceOnly", "EditDefaultsOnly",
+                      "VisibleAnywhere", "VisibleInstanceOnly",
+                      "VisibleDefaultsOnly", "BlueprintReadWrite",
+                      "BlueprintReadOnly", "BlueprintAssignable",
+                      "BlueprintCallable"}))
+          Exposed = true;
+      }
+      if (Cat && !Exposed)
+        Warn("Property has a Category set but is not exposed to the editor or "
+             "Blueprints with EditAnywhere, BlueprintReadWrite, "
+             "VisibleAnywhere, BlueprintReadOnly, BlueprintAssignable, "
+             "BlueprintCallable keywords.",
+             Cat->NameBegin, Cat->NameEnd);
     }
     // Deprecated specifiers.
     for (const SpecUse &U : Uses) {
@@ -1117,6 +1265,39 @@ void validateMacroUse(
             Err("'" + U.Written.str() +
                     "' is only allowed on multicast delegate properties",
                 U.NameBegin, U.NameEnd);
+      }
+    }
+    // Instanced/config property-type caps (UhtPropertyCaps).
+    if (Decls) {
+      bool WantInstanced = hasSpec(Uses, "Instanced");
+      bool WantConfig = hasSpec(Uses, "Config");
+      if (WantInstanced || WantConfig) {
+        if (const DeclaratorDecl *DD =
+                declAfterOffset(*Decls, Span.CloseParen)) {
+          switch (classifyPropValueType(DD->getType())) {
+          case UePropKind::NotObject:
+          case UePropKind::UClass:
+          case UePropKind::SoftWeak:
+            if (WantInstanced)
+              for (const SpecUse &U : Uses)
+                if (U.Canon == "Instanced")
+                  Err("'Instanced' is only allowed on an object property, an "
+                      "array of objects, a set of objects, or a map with an "
+                      "object value type.",
+                      U.NameBegin, U.NameEnd);
+            break;
+          case UePropKind::UObject:
+          case UePropKind::Interface:
+            if (WantConfig)
+              for (const SpecUse &U : Uses)
+                if (U.Canon == "Config")
+                  Err("Not allowed to use 'config' with object variables",
+                      U.NameBegin, U.NameEnd);
+            break;
+          case UePropKind::Unknown:
+            break;
+          }
+        }
       }
     }
   } else if (Span.Name == "UFUNCTION" || Span.Name == "UDELEGATE") {
@@ -1182,6 +1363,91 @@ void validateMacroUse(
           "should not both appear on the same function, they are mutually "
           "exclusive",
           LastBp->NameBegin, LastBp->NameEnd);
+
+    // Type-aware rules — only for UFUNCTION (UDELEGATE's "function" is a
+    // delegate signature, not a FunctionDecl).
+    if (Span.Name == "UFUNCTION" && Decls) {
+      const DeclaratorDecl *DD = declAfterOffset(*Decls, Span.CloseParen);
+      const auto *FD = DD ? dyn_cast<FunctionDecl>(DD) : nullptr;
+      const auto *MD = FD ? dyn_cast<CXXMethodDecl>(FD) : nullptr;
+      if (FD) {
+        auto ArgsRange = std::pair<size_t, size_t>{Span.OpenParen + 1,
+                                                   Span.CloseParen};
+        // Static functions can't be replicated.
+        if (Net && MD && MD->isStatic()) {
+          for (const SpecUse &U : Uses)
+            if (isAny(U, {"Client", "Server", "NetMulticast", "Remote",
+                          "ServiceRequest", "ServiceResponse"})) {
+              Err("Static functions can't be replicated", U.NameBegin,
+                  U.NameEnd);
+              break;
+            }
+        }
+        // Replicated functions can't have return values.
+        if (Net && !FD->getReturnType()->isVoidType())
+          Err("Replicated functions can't have return values", ArgsRange.first,
+              ArgsRange.second);
+        // BlueprintPure requires some output (return or out param).
+        if (SawPure && FD->getReturnType()->isVoidType()) {
+          bool HasOut = false;
+          for (const ParmVarDecl *P : FD->parameters()) {
+            QualType PT = P->getType().getCanonicalType();
+            const Type *TPT = PT.getTypePtrOrNull();
+            if (!TPT ||
+                !(TPT->isPointerType() || TPT->isReferenceType()))
+              continue;
+            QualType PE = TPT->getPointeeType();
+            if (!PE.isConstQualified())
+              HasOut = true;
+          }
+          if (!HasOut)
+            Err("BlueprintPure specifier is not allowed for functions with no "
+                "return value and no output parameters.",
+                ArgsRange.first, ArgsRange.second);
+        }
+        // FieldNotify function rules.
+        if (hasSpec(Uses, "FieldNotify")) {
+          std::string FN = FD->getName().str();
+          if (Enc != UeEncKind::Class)
+            Err("FieldNotify function '" + FN +
+                    "' are only valid as UClass member function.",
+                ArgsRange.first, ArgsRange.second);
+          if (FD->param_size() != 0)
+            Err("FieldNotify function '" + FN + "' must not have parameters.",
+                ArgsRange.first, ArgsRange.second);
+          if (FD->getReturnType()->isVoidType())
+            Err("FieldNotify function '" + FN + "' must return a value.",
+                ArgsRange.first, ArgsRange.second);
+          if (BpEvent)
+            Err("FieldNotify function '" + FN +
+                    "' cannot be a blueprint event.",
+                ArgsRange.first, ArgsRange.second);
+          if (!SawPure)
+            Err("FieldNotify function '" + FN + "' must be pure.",
+                ArgsRange.first, ArgsRange.second);
+        }
+        // Interface function rules.
+        if (Enc == UeEncKind::Interface) {
+          if (SawPure)
+            Err("BlueprintPure specifier is not allowed for interface "
+                "functions",
+                ArgsRange.first, ArgsRange.second);
+          if (BpEvent && MD && MD->isVirtual()) {
+            if (hasSpec(Uses, "BlueprintNativeEvent"))
+              Err("BlueprintNativeEvent functions must be non-virtual.",
+                  ArgsRange.first, ArgsRange.second);
+            else
+              Err("BlueprintImplementableEvents in Interfaces must not be "
+                  "declared 'virtual'",
+                  ArgsRange.first, ArgsRange.second);
+          } else if (!BpEvent && MD && !MD->isVirtual()) {
+            Err("Interface functions that are not BlueprintImplementableEvents "
+                "must be declared 'virtual'",
+                ArgsRange.first, ArgsRange.second);
+          }
+        }
+      }
+    }
   } else if (Span.Name == "UCLASS" || Span.Name == "UINTERFACE") {
     for (const SpecUse &U : Uses) {
       if (U.Canon == "DependsOn")
