@@ -21,6 +21,7 @@
 #include <cctype>
 #include <limits>
 #include <map>
+#include <set>
 
 namespace clang {
 namespace clangd {
@@ -216,6 +217,9 @@ const std::vector<UhtSpec> &specsForMacro(llvm::StringRef Macro) {
   } else if (Macro == "UPROPERTY") {
     Leaf = kUhtPropertyMember;
     LeafN = std::size(kUhtPropertyMember);
+  } else if (Macro == "UPARAM") {
+    Leaf = kUhtPropertyArgument;
+    LeafN = std::size(kUhtPropertyArgument);
   }
   std::vector<UhtSpec> V(kUhtDefault, kUhtDefault + std::size(kUhtDefault));
   if (Leaf)
@@ -248,7 +252,7 @@ const UhtSpec *findUhtSpec(const std::vector<UhtSpec> &V, llvm::StringRef Name) 
 bool isUeSpecifierMacro(llvm::StringRef Name) {
   return Name == "UCLASS" || Name == "USTRUCT" || Name == "UENUM" ||
          Name == "UINTERFACE" || Name == "UFUNCTION" || Name == "UPROPERTY" ||
-         Name == "UDELEGATE";
+         Name == "UDELEGATE" || Name == "UPARAM";
 }
 
 /// Produce a same-length copy of Src with comments and string/char literal
@@ -683,8 +687,12 @@ void collectMainFileDecls(
     else if (const auto *RD = dyn_cast<RecordDecl>(D))
       collectMainFileDecls(RD, SM, Out);
     else if (const auto *FD = dyn_cast<FunctionDecl>(D)) {
-      if (FD->hasBody())
-        collectMainFileDecls(FD, SM, Out);
+      // Parameters are not in decls() — collect them explicitly.
+      collectMainFileDecls(FD, SM, Out);
+      for (const ParmVarDecl *P : FD->parameters())
+        if (P->getBeginLoc().isValid() &&
+            SM.isWrittenInMainFile(P->getBeginLoc()))
+          Out.push_back({SM.getFileOffset(P->getBeginLoc()), P});
     } else if (const auto *LD = dyn_cast<LinkageSpecDecl>(D))
       collectMainFileDecls(LD, SM, Out);
   }
@@ -848,17 +856,22 @@ bool findTypeBody(llvm::StringRef Masked, const MacroSpan &Span,
 
 enum class UeEncKind { None, Class, Struct, Enum, Interface };
 
-/// Innermost UE type body containing Offset, if any.
+/// Innermost UE type body containing Offset, if any. Optionally returns
+/// the body's brace range.
 UeEncKind enclosingKind(const std::vector<MacroSpan> &Spans,
-                        llvm::StringRef Masked, size_t Offset) {
+                        llvm::StringRef Masked, size_t Offset,
+                        size_t *OutB = nullptr, size_t *OutE = nullptr) {
   size_t Best = std::numeric_limits<size_t>::max();
   UeEncKind Kind = UeEncKind::None;
+  size_t KB = 0, KE = 0;
   for (const MacroSpan &T : Spans) {
     size_t B, E;
     if (!findTypeBody(Masked, T, B, E))
       continue;
     if (Offset > B && Offset < E && E - B < Best) {
       Best = E - B;
+      KB = B;
+      KE = E;
       Kind = T.Name == "UCLASS"   ? UeEncKind::Class
              : T.Name == "USTRUCT" ? UeEncKind::Struct
              : T.Name == "UENUM"   ? UeEncKind::Enum
@@ -866,7 +879,54 @@ UeEncKind enclosingKind(const std::vector<MacroSpan> &Spans,
                                    : UeEncKind::None;
     }
   }
+  if (OutB && OutE && Kind != UeEncKind::None) {
+    *OutB = KB;
+    *OutE = KE;
+  }
   return Kind;
+}
+
+/// Specifier-derived flags of a UFUNCTION, used to validate references to
+/// it (BlueprintGetter/Setter, ReplicatedUsing) and UPARAM rules.
+struct UeFuncInfo {
+  bool Net = false;         // any client/server/netmulticast/remote
+  bool ServiceRequest = false;
+  bool ServiceResponse = false;
+  bool BlueprintCallable = false;
+  bool BlueprintPure = false;
+  bool BlueprintEvent = false; // implementable or native event
+};
+
+using UeFuncMap = std::map<const FunctionDecl *, UeFuncInfo>;
+
+/// Everything the AST provides for semantic checks, bundled so
+/// validateMacroUse stays readable. All fields may be null/empty when no
+/// AST is available (e.g. failed parses).
+struct UeAstInfo {
+  const std::vector<std::pair<uint32_t, const DeclaratorDecl *>> *Decls =
+      nullptr;
+  const UeFuncMap *FuncMap = nullptr;
+  const std::set<std::string> *RecordNames = nullptr;
+  const SourceManager *SM = nullptr;
+  bool EngineModule = false; // file lives under Engine/Source
+};
+
+/// Names of all CXXRecordDecls in the main file (for Within= checks).
+void collectRecordNames(const DeclContext *DC,
+                        std::set<std::string> &Out) {
+  for (const Decl *D : DC->decls()) {
+    if (const auto *RD = dyn_cast<CXXRecordDecl>(D))
+      Out.insert(RD->getName().str());
+    if (const auto *ND = dyn_cast<NamespaceDecl>(D))
+      collectRecordNames(ND, Out);
+    else if (const auto *RD = dyn_cast<RecordDecl>(D))
+      collectRecordNames(RD, Out);
+    else if (const auto *FD = dyn_cast<FunctionDecl>(D)) {
+      if (FD->hasBody())
+        collectRecordNames(FD, Out);
+    } else if (const auto *LD = dyn_cast<LinkageSpecDecl>(D))
+      collectRecordNames(LD, Out);
+  }
 }
 
 } // namespace
@@ -1072,12 +1132,198 @@ bool findTypeBody(llvm::StringRef Masked, const MacroSpan &Span,
   return false;
 }
 
+/// Extract UHT-equivalent flags from a UFUNCTION's specifier uses.
+UeFuncInfo funcInfoFromUses(const std::vector<SpecUse> &Uses) {
+  UeFuncInfo I;
+  bool SawPure = false, SawImpure = false;
+  for (const SpecUse &U : Uses) {
+    if (isAny(U, {"Client", "Server", "NetMulticast", "Remote"}))
+      I.Net = true;
+    if (U.Canon == "ServiceRequest") {
+      I.Net = true;
+      I.ServiceRequest = true;
+    }
+    if (U.Canon == "ServiceResponse") {
+      I.Net = true;
+      I.ServiceResponse = true;
+    }
+    if (U.Canon == "BlueprintCallable")
+      I.BlueprintCallable = true;
+    if (U.Canon == "BlueprintImplementableEvent" ||
+        U.Canon == "BlueprintNativeEvent")
+      I.BlueprintEvent = true;
+    if (U.Canon == "BlueprintPure") {
+      if (isFalseValue(U))
+        SawImpure = true;
+      else
+        SawPure = true;
+    }
+  }
+  I.BlueprintPure = SawPure && !SawImpure;
+  return I;
+}
+
+/// First FunctionDecl named Name whose begin offset lies in [B,E).
+const FunctionDecl *findFunctionInRange(
+    const std::vector<std::pair<uint32_t, const DeclaratorDecl *>> &Decls,
+    size_t B, size_t E, llvm::StringRef Name) {
+  auto It = std::lower_bound(Decls.begin(), Decls.end(), (uint32_t)B,
+                             [](const auto &E2, uint32_t V) {
+                               return E2.first < V;
+                             });
+  for (; It != Decls.end() && It->first < E; ++It) {
+    if (const auto *FD = dyn_cast<FunctionDecl>(It->second))
+      if (FD->getName() == Name)
+        return FD;
+  }
+  return nullptr;
+}
+
+/// Any declarator named Name with begin offset in [B,E) — used to prove a
+/// Within= name exists but isn't a class.
+bool anyDeclNamedInRange(
+    const std::vector<std::pair<uint32_t, const DeclaratorDecl *>> &Decls,
+    size_t B, size_t E, llvm::StringRef Name) {
+  auto It = std::lower_bound(Decls.begin(), Decls.end(), (uint32_t)B,
+                             [](const auto &E2, uint32_t V) {
+                               return E2.first < V;
+                             });
+  for (; It != Decls.end() && It->first < E; ++It)
+    if (It->second->getName() == Name)
+      return true;
+  return false;
+}
+
+/// Is this property type an array (TArray or C array)?
+bool isArrayPropType(QualType T) {
+  const Type *TP = T.getCanonicalType().getTypePtrOrNull();
+  if (!TP)
+    return false;
+  if (TP->isArrayType())
+    return true;
+  const auto *RD = TP->getAsCXXRecordDecl();
+  const auto *CTSD = RD ? dyn_cast<ClassTemplateSpecializationDecl>(RD)
+                        : nullptr;
+  return CTSD && CTSD->getSpecializedTemplate()->getName() == "TArray";
+}
+
+/// Canonical-type equality for UHT IsSameType approximation.
+bool sameCanonicalType(QualType A, QualType B) {
+  return !A.isNull() && !B.isNull() &&
+         A.getCanonicalType() == B.getCanonicalType();
+}
+
+/// Non-const lvalue reference parameter (banned on replicated functions).
+bool isNonConstRefParam(const ParmVarDecl *P) {
+  const Type *TP = P->getType().getCanonicalType().getTypePtrOrNull();
+  if (!TP || !TP->isLValueReferenceType())
+    return false;
+  return !TP->getPointeeType().isConstQualified();
+}
+
+/// Validate a BlueprintGetter/Setter or ReplicatedUsing reference on a
+/// UPROPERTY. TargetFn is the FunctionDecl found in the class (may be
+/// null); Info is its UHT flag set when it is a UFUNCTION.
+void validateNamedFunctionRef(llvm::StringRef Contents,
+                              llvm::StringRef FileName,
+                              const SpecUse &Ref, llvm::StringRef RefKind,
+                              QualType PropType, bool PropIsArray,
+                              const FunctionDecl *TargetFn,
+                              const UeFuncInfo *Info, bool TargetIsUfun,
+                              llvm::StringRef PropTypeStr,
+                              std::vector<Diag> &Out) {
+  auto Err = [&](const llvm::Twine &Msg) {
+    Out.push_back(makeSpecDiag(Contents, FileName, DiagnosticsEngine::Error,
+                               Msg.str(), Ref.NameBegin, Ref.NameEnd));
+  };
+  if (!TargetFn) {
+    // Not in this class — could be a parent class or another file; UHT
+    // searches the hierarchy, so only diagnose when we can prove absence
+    // is impossible to determine. Skip.
+    return;
+  }
+  if (!TargetIsUfun) {
+    // A same-named method exists but it isn't a UFUNCTION — UHT's function
+    // lookup won't find it.
+    if (RefKind == "repnotify")
+      Err("Replication notification function '" + Ref.Value +
+          "' not found");
+    else
+      Err("Blueprint Property " + RefKind + " function '" + Ref.Value +
+          "' not found");
+    return;
+  }
+  llvm::StringRef FN = TargetFn->getName();
+  size_t NP = TargetFn->param_size();
+  const ParmVarDecl *P0 =
+      NP >= 1 ? TargetFn->getParamDecl(0) : nullptr;
+  const ParmVarDecl *P1 =
+      NP >= 2 ? TargetFn->getParamDecl(1) : nullptr;
+
+  if (RefKind == "getter") {
+    if (NP != 0)
+      Err("Blueprint Property getter function '" + FN.str() +
+          "' must not have parameters.");
+    if (TargetFn->getReturnType()->isVoidType() ||
+        !sameCanonicalType(TargetFn->getReturnType(), PropType))
+      Err("Blueprint Property getter function '" + FN.str() +
+          "' must have return value of type '" + PropTypeStr + "'.");
+    if (Info->BlueprintEvent)
+      Err("Blueprint Property getter function '" + FN.str() +
+          "' cannot be a blueprint event.");
+    if (!Info->BlueprintPure)
+      Err("Blueprint Property getter function '" + FN.str() +
+          "' must be pure.");
+  } else if (RefKind == "setter") {
+    if (!TargetFn->getReturnType()->isVoidType())
+      Err("Blueprint Property setter function '" + FN.str() +
+          "' must not have a return value.");
+    if (NP != 1 || !P0 || !sameCanonicalType(P0->getType(), PropType))
+      Err("Blueprint Property setter function '" + FN.str() +
+          "' must have exactly one parameter of type '" + PropTypeStr + "'.");
+    if (Info->BlueprintEvent)
+      Err("Blueprint Property setter function '" + FN.str() +
+          "' cannot be a blueprint event.");
+    if (!Info->BlueprintCallable)
+      Err("Blueprint Property setter function '" + FN.str() +
+          "' must be a blueprint callable.");
+    if (Info->BlueprintPure)
+      Err("Blueprint Property setter function '" + FN.str() +
+          "' must not be pure.");
+  } else { // repnotify
+    if (!TargetFn->getReturnType()->isVoidType())
+      Err("Replication notification function '" + FN.str() +
+          "' must not have a return value.");
+    unsigned MaxP = PropIsArray ? 2 : 1;
+    if (NP > MaxP)
+      Err("Replication notification function '" + FN.str() +
+          "' has too many parameters.");
+    if (NP >= 1 && P0 && !sameCanonicalType(P0->getType(), PropType))
+      Err("Replication notification function '" + FN.str() +
+          "' first (optional) parameter must be of type '" + PropTypeStr +
+          "'.");
+    // Second param must be const TArray<uint8>& — approximated as a const
+    // reference; full check needs the element type.
+    if (NP >= 2 && P1) {
+      const Type *PT = P1->getType().getCanonicalType().getTypePtrOrNull();
+      bool Ok = PT && PT->isLValueReferenceType() &&
+                PT->getPointeeType().isConstQualified();
+      if (!Ok)
+        Err("Replication notification function '" + FN.str() +
+            "' second (optional) parameter must be of type "
+            "'const TArray<uint8>&'.");
+    }
+  }
+}
+
 /// Emit UHT-parity diagnostics for one macro invocation.
-void validateMacroUse(
-    llvm::StringRef Contents, llvm::StringRef FileName, const MacroSpan &Span,
-    llvm::StringRef Masked, const std::vector<MacroSpan> &AllSpans,
-    const std::vector<std::pair<uint32_t, const DeclaratorDecl *>> *Decls,
-    std::vector<Diag> &Out) {
+void validateMacroUse(llvm::StringRef Contents, llvm::StringRef FileName,
+                      const MacroSpan &Span, llvm::StringRef Masked,
+                      const std::vector<MacroSpan> &AllSpans,
+                      const UeAstInfo *Ast, std::vector<Diag> &Out) {
+  const auto *Decls = Ast ? Ast->Decls : nullptr;
+  const auto *FuncMap = Ast ? Ast->FuncMap : nullptr;
+  const auto *SM = Ast ? Ast->SM : nullptr;
   const std::vector<UhtSpec> &Table = specsForMacro(Span.Name);
   std::vector<SpecUse> Uses = parseSpecUses(Masked, Span, Table);
 
@@ -1300,6 +1546,63 @@ void validateMacroUse(
         }
       }
     }
+    // Named-function references: BlueprintGetter/Setter, ReplicatedUsing.
+    if (Decls && FuncMap && Enc == UeEncKind::Class) {
+      size_t EB = 0, EE = 0;
+      enclosingKind(AllSpans, Masked, Span.OpenParen, &EB, &EE);
+      const DeclaratorDecl *PD = declAfterOffset(*Decls, Span.CloseParen);
+      if (PD && (EB || EE)) {
+        QualType PropType = PD->getType();
+        std::string PropTypeStr = PD->getType().getAsString();
+        bool PropIsArray = isArrayPropType(PropType);
+        for (const SpecUse &U : Uses) {
+          llvm::StringRef V = U.Value;
+          V = V.trim();
+          if (V.empty() || V.contains(' '))
+            continue;
+          llvm::StringRef Kind;
+          if (U.Canon == "BlueprintGetter")
+            Kind = "getter";
+          else if (U.Canon == "BlueprintSetter")
+            Kind = "setter";
+          else if (U.Canon == "ReplicatedUsing")
+            Kind = "repnotify";
+          else
+            continue;
+          const FunctionDecl *TF =
+              findFunctionInRange(*Decls, EB, EE, V);
+          const UeFuncInfo *Info = nullptr;
+          bool IsUfun = false;
+          if (TF) {
+            auto It = FuncMap->find(TF);
+            if (It != FuncMap->end()) {
+              Info = &It->second;
+              IsUfun = true;
+            }
+          }
+          if (Info || TF)
+            validateNamedFunctionRef(Contents, FileName, U, Kind, PropType,
+                                     PropIsArray, TF, Info, IsUfun,
+                                     PropTypeStr, Out);
+        }
+      }
+    }
+    // Engine modules require an explicit Category on exposed properties.
+    if (Ast && Ast->EngineModule) {
+      bool HasCat = hasSpec(Uses, "Category");
+      bool Exposed = false;
+      for (const SpecUse &U : Uses)
+        if (isAny(U, {"EditAnywhere", "EditInstanceOnly", "EditDefaultsOnly",
+                      "VisibleAnywhere", "VisibleInstanceOnly",
+                      "VisibleDefaultsOnly", "BlueprintReadWrite",
+                      "BlueprintReadOnly", "BlueprintAssignable",
+                      "BlueprintCallable"}))
+          Exposed = true;
+      if (Exposed && !HasCat)
+        Err("An explicit Category specifier is required for any property "
+            "exposed to the editor or Blueprints in an Engine module.",
+            Span.OpenParen + 1, Span.CloseParen);
+    }
   } else if (Span.Name == "UFUNCTION" || Span.Name == "UDELEGATE") {
     bool Net = hasSpec(Uses, "Client") || hasSpec(Uses, "Server") ||
                hasSpec(Uses, "NetMulticast") || hasSpec(Uses, "Remote") ||
@@ -1446,6 +1749,73 @@ void validateMacroUse(
                 ArgsRange.first, ArgsRange.second);
           }
         }
+        // Replicated functions: no non-const reference parameters.
+        if (Net) {
+          for (const ParmVarDecl *P : FD->parameters())
+            if (isNonConstRefParam(P)) {
+              size_t PO = 0;
+              if (SM && P->getLocation().isValid() &&
+                  SM->isWrittenInMainFile(P->getLocation()))
+                PO = SM->getFileOffset(P->getLocation());
+              Err("Replicated parameters cannot be passed by non-const "
+                  "reference",
+                  PO ? PO : ArgsRange.first, PO ? PO + P->getName().size()
+                                                : ArgsRange.second);
+            }
+        }
+        // Engine modules require Category on blueprint-accessible functions.
+        if (Ast && Ast->EngineModule) {
+          bool HasCat = hasSpec(Uses, "Category");
+          bool BpAccess = hasSpec(Uses, "BlueprintCallable") || SawPure;
+          bool Internal = hasSpec(Uses, "BlueprintInternalUseOnly") ||
+                          hasSpec(Uses, "BlueprintInternalUseOnlyHierarchical");
+          if (BpAccess && !HasCat && !Internal)
+            Err("An explicit Category specifier is required for Blueprint "
+                "accessible functions in an Engine module.",
+                ArgsRange.first, ArgsRange.second);
+        }
+      }
+    }
+  } else if (Span.Name == "UPARAM") {
+    // Parameter specifiers (PropertyArgument table) — semantic rules need
+    // the owning function's replication flags.
+    if (Decls && FuncMap) {
+      const DeclaratorDecl *DD = declAfterOffset(*Decls, Span.CloseParen);
+      const auto *PV = DD ? dyn_cast<ParmVarDecl>(DD) : nullptr;
+      const FunctionDecl *FN = nullptr;
+      if (PV && PV->getDeclContext()->isFunctionOrMethod())
+        FN = FunctionDecl::castFromDeclContext(PV->getDeclContext());
+      auto It = FN ? FuncMap->find(FN) : FuncMap->end();
+      if (It != FuncMap->end()) {
+        const UeFuncInfo &Info = It->second;
+        bool NotRep = hasSpec(Uses, "NotReplicated");
+        bool RefOut = hasSpec(Uses, "Ref");
+        auto ArgsR = std::pair<size_t, size_t>{Span.OpenParen + 1,
+                                               Span.CloseParen};
+        if (NotRep) {
+          if (!Info.Net)
+            Err("Only parameters in service request functions can be marked "
+                "NotReplicated",
+                ArgsR.first, ArgsR.second);
+          else if (!Info.ServiceRequest)
+            Err("Only service request functions cannot contain NotReplicated "
+                "parameters",
+                ArgsR.first, ArgsR.second);
+        }
+        if (RefOut && Info.Net) {
+          if (Info.ServiceRequest && !NotRep)
+            Err("Service request functions cannot contain out parameters, "
+                "unless marked NotReplicated",
+                ArgsR.first, ArgsR.second);
+          else if (!Info.ServiceRequest)
+            Err("Replicated functions cannot contain out parameters",
+                ArgsR.first, ArgsR.second);
+        }
+      } else if (FN && hasSpec(Uses, "NotReplicated")) {
+        // NotReplicated on a param of a non-replicated function.
+        Err("Only parameters in service request functions can be marked "
+            "NotReplicated",
+            Span.OpenParen + 1, Span.CloseParen);
       }
     }
   } else if (Span.Name == "UCLASS" || Span.Name == "UINTERFACE") {
@@ -1460,6 +1830,20 @@ void validateMacroUse(
         Err("The '" + U.Written.str() +
                 "' class specifier is only valid in the NoExportTypes.h file",
             U.NameBegin, U.NameEnd);
+      else if (U.Canon == "Within" && U.Value.size() && Decls &&
+               Ast && Ast->RecordNames) {
+        // Within= must name a UCLASS. We can only prove failure when the
+        // name exists in this TU but isn't a record — otherwise it may
+        // live in another file.
+        llvm::StringRef V = U.Value;
+        V = V.trim();
+        if (!V.empty() && !V.contains(' ') &&
+            !Ast->RecordNames->count(V.str()) &&
+            anyDeclNamedInRange(*Decls, 0, std::numeric_limits<uint32_t>::max(),
+                                V))
+          Err("Within class '" + V.str() + "' not found", U.NameBegin,
+              U.NameEnd);
+      }
     }
   }
 }
@@ -1473,18 +1857,36 @@ ueSpecifierDiagnostics(llvm::StringRef Contents, llvm::StringRef FileName,
   std::string Masked = maskNonCode(Contents);
   auto Spans = findSpecifierMacros(Masked);
 
-  // Index the TU's declarators once so type-dependent rules can find the
-  // member each UPROPERTY annotates.
+  UeAstInfo Ast;
   std::vector<std::pair<uint32_t, const DeclaratorDecl *>> Decls;
-  const ASTContext *UseCtx = Ctx;
-  if (UseCtx) {
-    collectMainFileDecls(UseCtx->getTranslationUnitDecl(),
-                         UseCtx->getSourceManager(), Decls);
+  UeFuncMap FuncMap;
+  std::set<std::string> RecordNames;
+  if (Ctx) {
+    const SourceManager &SM = Ctx->getSourceManager();
+    collectMainFileDecls(Ctx->getTranslationUnitDecl(), SM, Decls);
     std::sort(Decls.begin(), Decls.end());
+    collectRecordNames(Ctx->getTranslationUnitDecl(), RecordNames);
+    // Pre-pass: specifier flags of every UFUNCTION, for UPARAM rules and
+    // named-function reference checks.
+    for (const MacroSpan &Span : Spans) {
+      if (Span.Name != "UFUNCTION")
+        continue;
+      const DeclaratorDecl *DD = declAfterOffset(Decls, Span.CloseParen);
+      const auto *FD = DD ? dyn_cast<FunctionDecl>(DD) : nullptr;
+      if (!FD)
+        continue;
+      auto Uses = parseSpecUses(Masked, Span, specsForMacro("UFUNCTION"));
+      FuncMap[FD] = funcInfoFromUses(Uses);
+    }
+    Ast.Decls = &Decls;
+    Ast.FuncMap = &FuncMap;
+    Ast.RecordNames = &RecordNames;
+    Ast.SM = &SM;
+    Ast.EngineModule = FileName.contains("/Engine/Source/");
   }
   for (const MacroSpan &Span : Spans)
     validateMacroUse(Contents, FileName, Span, Masked, Spans,
-                     UseCtx ? &Decls : nullptr, Out);
+                     Ctx ? &Ast : nullptr, Out);
   return Out;
 }
 

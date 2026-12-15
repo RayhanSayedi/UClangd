@@ -174,3 +174,11 @@ static const UhtSpec kUhtPropertyMember[] = {
     {"VisibleDefaultsOnly", UhtVal::None, "Property is visible only on class defaults in the editor."},
     {"VisibleInstanceOnly", UhtVal::None, "Property is visible only on placed instances in the editor."},
 };
+
+static const UhtSpec kUhtPropertyArgument[] = {
+    {"Const", UhtVal::None, ""},
+    {"NotReplicated", UhtVal::None, ""},
+    {"Ref", UhtVal::None, ""},
+    {"Required", UhtVal::None, ""},
+    {"Verse", UhtVal::OptEqKVList, ""},
+};
