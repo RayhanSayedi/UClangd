@@ -65,9 +65,10 @@ ueSpecifierCompletions(const UeSpecifierContext &Ctx);
 std::optional<std::string>
 ueSpecifierDocumentation(llvm::StringRef Contents, Position Pos);
 
-/// Warnings for specifier names inside UE macro invocations that are not
-/// in the known specifier tables (likely typos). Purely text-based, so it
-/// works even when the AST cannot see inside the macro arguments.
+/// Errors for specifier names inside UE macro invocations that are not
+/// in the known specifier tables (likely typos — UHT fails the build on
+/// these anyway). Purely text-based, so it works even when the AST
+/// cannot see inside the macro arguments.
 std::vector<Diag> ueSpecifierDiagnostics(llvm::StringRef Contents,
                                         llvm::StringRef FileName);
 

@@ -913,7 +913,7 @@ ueSpecifierDiagnostics(llvm::StringRef Contents, llvm::StringRef FileName) {
         continue;
       Diag D;
       D.Source = Diag::Clangd;
-      D.Severity = DiagnosticsEngine::Warning;
+      D.Severity = DiagnosticsEngine::Error;
       D.InsideMainFile = true;
       D.File = FileName.str();
       D.AbsFile = FileName.str();
