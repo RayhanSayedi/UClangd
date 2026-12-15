@@ -15,7 +15,14 @@
 namespace clang {
 namespace clangd {
 
-std::string versionString() { return clang::getClangToolFullVersion("clangd"); }
+std::string versionString() {
+  // UClangd: report the fork's identity so clients can detect the
+  // UE-specialized build (e.g. "uclangd version 20.1.8 ...").
+  std::string V = clang::getClangToolFullVersion("clangd");
+  if (V.rfind("clangd", 0) == 0)
+    return "uclangd" + V.substr(6);
+  return "uclangd " + V;
+}
 
 std::string platformString() {
   static std::string PlatformString = []() {

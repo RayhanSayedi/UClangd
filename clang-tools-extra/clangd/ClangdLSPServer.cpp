@@ -694,6 +694,15 @@ void ClangdLSPServer::onInitialize(const InitializeParams &Params,
     Result["offsetEncoding"] = *Opts.Encoding;
   Reply(std::move(Result));
 
+  // UClangd: advertise UE capabilities to aware clients via a custom
+  // notification. Stock clients ignore unknown notifications.
+  notify("uclangd/serverInfo", llvm::json::Object{
+                                    {"name", "uclangd"},
+                                    {"version", versionString()},
+                                    {"uclangd", true},
+                                    {"features", llvm::json::Array{}},
+                                });
+
   // Apply settings after we're fully initialized.
   // This can start background indexing and in turn trigger LSP notifications.
   applyConfiguration(Params.initializationOptions.ConfigSettings);

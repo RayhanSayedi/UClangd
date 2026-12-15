@@ -1,44 +1,86 @@
-# The LLVM Compiler Infrastructure
+# UClangd
 
-[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/llvm/llvm-project/badge)](https://securityscorecards.dev/viewer/?uri=github.com/llvm/llvm-project)
-[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/8273/badge)](https://www.bestpractices.dev/projects/8273)
-[![libc++](https://github.com/llvm/llvm-project/actions/workflows/libcxx-build-and-test.yaml/badge.svg?branch=main&event=schedule)](https://github.com/llvm/llvm-project/actions/workflows/libcxx-build-and-test.yaml?query=event%3Aschedule)
+**UE-specialized clangd** — a fork of [LLVM](https://llvm.org/)'s clangd, tuned for
+[Unreal Engine](https://www.unrealengine.com/) C++ development and maintained as part of
+[UConnect](https://github.com/) (the UE-focused VS Code extension).
 
-Welcome to the LLVM project!
+UClangd is a **drop-in, stock-LSP-compatible clangd**: it speaks the standard clangd
+protocol, so it works with VS Code (via UConnect), Neovim, Emacs, and any LSP client —
+no custom protocol, no lock-in.
 
-This repository contains the source code for LLVM, a toolkit for the
-construction of highly optimized compilers, optimizers, and run-time
-environments.
+## Why a fork?
 
-The LLVM project has multiple components. The core of the project is
-itself called "LLVM". This contains all of the tools, libraries, and header
-files needed to process intermediate representations and convert them into
-object files. Tools include an assembler, disassembler, bitcode analyzer, and
-bitcode optimizer.
+Stock clangd treats Unreal headers as generic C++ and misses UE semantics:
 
-C-like languages use the [Clang](https://clang.llvm.org/) frontend. This
-component compiles C, C++, Objective-C, and Objective-C++ code into LLVM bitcode
--- and from there into object files, using LLVM.
+- `UCLASS(...)` / `UPROPERTY(...)` macro arguments aren't valid C++ — clangd can't
+  complete or hover specifiers inside them
+- `.generated.h` reflection headers appear/disappear as UHT runs — clangd reports
+  phantom "file not found" errors
+- UHT contracts (`OnRep`, `BlueprintImplementableEvent`, `exec<>`) aren't understood
+- UE's huge compile commands (thousands of `-I`/`-D` flags, `@file.rsp` response
+  files) make first-completion and indexing needlessly slow
 
-Other components include:
-the [libc++ C++ standard library](https://libcxx.llvm.org),
-the [LLD linker](https://lld.llvm.org), and more.
+UClangd fixes these **inside the language server** instead of layering workarounds
+on top in the editor.
 
-## Getting the Source Code and Building LLVM
+## Base version
 
-Consult the
-[Getting Started with LLVM](https://llvm.org/docs/GettingStarted.html#getting-the-source-code-and-building-llvm)
-page for information on building and running LLVM.
+Pinned to **`llvmorg-20.1.8`** — the exact clang generation shipped with
+**Unreal Engine 5.9** (`v26_clang-20.1.8`). UE5.x is the last Unreal generation to
+use clangd (UE6 moves to Verse), so this pin is stable long-term.
 
-For information on how to contribute to the LLVM project, please take a look at
-the [Contributing to LLVM](https://llvm.org/docs/Contributing.html) guide.
+## Building from source
 
-## Getting in touch
+### Prerequisites
 
-Join the [LLVM Discourse forums](https://discourse.llvm.org/), [Discord
-chat](https://discord.gg/xS7Z362),
-[LLVM Office Hours](https://llvm.org/docs/GettingInvolved.html#office-hours) or
-[Regular sync-ups](https://llvm.org/docs/GettingInvolved.html#online-sync-ups).
+- **Linux**: `clang`/`clang++` or `g++`, `cmake >= 3.20`, `ninja`, ~10 GB disk
+- **Windows**: Visual Studio 2022 (C++ workload) or clang-cl, `cmake`, `ninja`
+- **macOS**: Xcode Command Line Tools, `cmake`, `ninja`
+- Optional: `ccache`/`sccache` for fast rebuilds
 
-The LLVM project has adopted a [code of conduct](https://llvm.org/docs/CodeOfConduct.html) for
-participants to all modes of communication within the project.
+### Build (all platforms)
+
+```bash
+git clone --filter=blob:none --branch llvmorg-20.1.8 \
+  https://github.com/llvm/llvm-project.git uclangd-src
+cd uclangd-src
+git sparse-checkout init --cone
+git sparse-checkout set clang clang-tools-extra cmake llvm utils third-party
+git checkout
+
+cmake -G Ninja -S llvm -B build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DLLVM_ENABLE_PROJECTS="clang;clang-tools-extra" \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+
+ninja -C build clangd clangd-indexer
+```
+
+Binaries land in `build/bin/` (`clangd`, `clangd-indexer`). UConnect's setup wizard
+automates all of this, including portable cmake/ninja downloads.
+
+## Feature roadmap
+
+| Phase | Feature | Status |
+|---|---|---|
+| 1 | UClangd identity (`--version`, `uclangd/serverInfo` LSP notification) | ✅ |
+| 2 | UE compile-flag normalization (rsp files, PCH args, UE defines) | 🚧 |
+| 3 | Preparse-include curation (fast first-completion) | 📋 |
+| 4 | Response-file matchers for engine source | 📋 |
+| 5 | Native `.generated.h` awareness | 📋 |
+| 6 | UHT contract diagnostics (OnRep/BNE/`exec<>`) | 📋 |
+| 7 | Specifier completion inside macro args | 📋 |
+| 8 | Header reload on UHT regen (no clangd restart) | 📋 |
+| 9 | Shared UE preamble across translation units | 📋 |
+
+## License
+
+Apache-2.0 with LLVM Exceptions — same as upstream LLVM (see `LICENSE.TXT`).
+UE-specific patches are original work contributed to this fork.
+
+## Acknowledgments
+
+Built on the LLVM project. Prior art that informed the design:
+[boocs/unreal-clangd](https://github.com/boocs/unreal-clangd) (VS Code extension —
+preparse-include curation, rsp matchers), `unreal-sense.nvim`, and the
+[clangd issue tracker](https://github.com/clangd/clangd).
