@@ -1248,11 +1248,35 @@ void ASTWorker::generateDiagnostics(
     AST = NewAST ? std::make_unique<ParsedAST>(std::move(*NewAST)) : nullptr;
     if (AST) {
       // E10: UE specifier checks are text-based and independent of the
-      // clang parse — append them to the fresh AST's diagnostics.
-      auto SpecDiags = ueSpecifierDiagnostics(
-          Inputs.Contents, FileName, &(*AST)->getASTContext());
-      if (!SpecDiags.empty())
-        (*AST)->appendDiagnostics(std::move(SpecDiags));
+      // clang parse — append them to the fresh AST's diagnostics. The AST
+      // context is unavailable when the clang build itself failed.
+      if ((*AST)->hasCompilerInstance()) {
+        auto SpecDiags = ueSpecifierDiagnostics(
+            Inputs.Contents, FileName, &(*AST)->getASTContext());
+        if (!SpecDiags.empty())
+          (*AST)->appendDiagnostics(std::move(SpecDiags));
+      }
+      // Stale .generated.h detection: UHT bakes the includer's line
+      // numbers into FID_<hash>_<line>_* macros, so editing a header
+      // without rerunning UHT leaves GENERATED_BODY() referencing
+      // undefined FID_* names. Surface that as an actionable diagnostic.
+      for (const Diag &D : (*AST)->getDiagnostics()) {
+        if (D.Message.find("FID_") != std::string::npos &&
+            D.Message.find("Unknown type name") != std::string::npos) {
+          Diag S;
+          S.Source = Diag::Clangd;
+          S.Severity = DiagnosticsEngine::Warning;
+          S.InsideMainFile = true;
+          S.File = FileName;
+          S.AbsFile = FileName;
+          S.Message =
+              "Unreal Header Tool output appears stale (undefined FID_* "
+              "macros) — run UHT to regenerate .generated.h files";
+          S.Range = D.Range;
+          (*AST)->appendDiagnostics({std::move(S)});
+          break;
+        }
+      }
     }
   } else {
     log("Skipping rebuild of the AST for {0}, inputs are the same.", FileName);

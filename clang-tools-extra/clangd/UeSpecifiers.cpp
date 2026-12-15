@@ -929,6 +929,110 @@ void collectRecordNames(const DeclContext *DC,
   }
 }
 
+/// Scan `meta=(...)` groups inside a macro invocation and hint when a
+/// "key" is actually a reflection specifier name — a common mistake,
+/// since meta keys and specifiers look alike.
+void checkMetaKeys(llvm::StringRef Contents, llvm::StringRef FileName,
+                   const MacroSpan &Span, llvm::StringRef Masked,
+                   const std::vector<UhtSpec> &Table, std::vector<Diag> &Out) {
+  // Find `meta = (` groups at argument depth 1. We start inside the macro's
+  // parens, so argument depth is already 1.
+  int Depth = 1;
+  for (size_t I = Span.OpenParen + 1; I < Span.CloseParen &&
+                                 I < Masked.size();
+       ++I) {
+    char C = Masked[I];
+    if (C == '(') {
+      ++Depth;
+      continue;
+    }
+    if (C == ')') {
+      --Depth;
+      continue;
+    }
+    if (Depth != 1 || !(isalpha(C) || C == '_'))
+      continue;
+    // Candidate identifier at depth 1 — check for `meta = (`.
+    size_t J = I + 1;
+    while (J < Masked.size() && (isalnum(Masked[J]) || Masked[J] == '_'))
+      ++J;
+    if (!specNameEq(Masked.substr(I, J - I), "meta")) {
+      I = J - 1;
+      continue;
+    }
+    size_t P = J;
+    while (P < Masked.size() && isspace(Masked[P]))
+      ++P;
+    if (P >= Masked.size() || Masked[P] != '=') {
+      I = J - 1;
+      continue;
+    }
+    ++P;
+    while (P < Masked.size() && isspace(Masked[P]))
+      ++P;
+    if (P >= Masked.size() || Masked[P] != '(') {
+      I = J - 1;
+      continue;
+    }
+    // Match the meta group's close paren.
+    int D2 = 0;
+    size_t K = P;
+    for (; K < Masked.size(); ++K) {
+      if (Masked[K] == '(')
+        ++D2;
+      else if (Masked[K] == ')') {
+        if (--D2 == 0)
+          break;
+      }
+    }
+    if (K >= Masked.size())
+      break;
+    // Iterate top-level segments inside (P, K): each `Key` or `Key=...`.
+    int GD = 0;
+    size_t Seg = P + 1;
+    auto CheckKey = [&](size_t B, size_t E) {
+      size_t A = B;
+      while (A < E && isspace(Masked[A]))
+        ++A;
+      size_t Z = A;
+      while (Z < E && (isalnum(Masked[Z]) || Masked[Z] == '_'))
+        ++Z;
+      if (Z == A)
+        return;
+      llvm::StringRef Key = Masked.substr(A, Z - A);
+      for (const UhtSpec &S : Table)
+        if (specNameEq(Key, S.Name)) {
+          Diag D;
+          D.Source = Diag::Clangd;
+          D.Severity = DiagnosticsEngine::Remark;
+          D.InsideMainFile = true;
+          D.File = FileName.str();
+          D.AbsFile = FileName.str();
+          D.Message =
+              "'" + Key.str() +
+              "' is a reflection specifier, not a meta key — did you mean "
+              "to move it outside meta=(...)?";
+          D.Range = {offsetToPosition(Contents, A),
+                     offsetToPosition(Contents, Z)};
+          Out.push_back(std::move(D));
+          return;
+        }
+    };
+    for (size_t M = P + 1; M <= K; ++M) {
+      char MC = M < K ? Masked[M] : ',';
+      if (MC == '(') {
+        ++GD;
+      } else if (MC == ')') {
+        --GD;
+      } else if ((MC == ',' && GD == 0) || M == K) {
+        CheckKey(Seg, M);
+        Seg = M + 1;
+      }
+    }
+    I = K;
+  }
+}
+
 } // namespace
 
 std::optional<UeSpecifierContext>
@@ -1391,6 +1495,10 @@ void validateMacroUse(llvm::StringRef Contents, llvm::StringRef FileName,
       break;
     }
   }
+
+  // 1b) meta=(...) keys that collide with specifier names — almost
+  // always a misplaced specifier rather than intentional metadata.
+  checkMetaKeys(Contents, FileName, Span, Masked, Table, Out);
 
   // 2) Cross-specifier rules, mirroring the UHT specifier bodies.
   if (Span.Name == "UPROPERTY") {

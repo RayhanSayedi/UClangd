@@ -65,6 +65,10 @@ public:
   /// Note that the returned ast will not contain decls from the preamble that
   /// were not deserialized during parsing. Clients should expect only decls
   /// from the main file to be in the AST.
+  /// False when the clang build failed before producing a CompilerInstance
+  /// (e.g. PCH/BeginSourceFile errors) — getASTContext() is not safe then.
+  bool hasCompilerInstance() const { return Clang != nullptr; }
+
   ASTContext &getASTContext();
   const ASTContext &getASTContext() const;
 
