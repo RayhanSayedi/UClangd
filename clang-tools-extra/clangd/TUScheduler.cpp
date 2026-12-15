@@ -1249,7 +1249,8 @@ void ASTWorker::generateDiagnostics(
     if (AST) {
       // E10: UE specifier checks are text-based and independent of the
       // clang parse — append them to the fresh AST's diagnostics.
-      auto SpecDiags = ueSpecifierDiagnostics(Inputs.Contents, FileName);
+      auto SpecDiags = ueSpecifierDiagnostics(
+          Inputs.Contents, FileName, &(*AST)->getASTContext());
       if (!SpecDiags.empty())
         (*AST)->appendDiagnostics(std::move(SpecDiags));
     }
@@ -1278,7 +1279,8 @@ void ASTWorker::generateDiagnostics(
     // command line if there were any.
     // FIXME: we might have got more errors while trying to build the
     // AST, surface them too.
-    auto SpecDiags = ueSpecifierDiagnostics(Inputs.Contents, FileName);
+    auto SpecDiags =
+        ueSpecifierDiagnostics(Inputs.Contents, FileName, nullptr);
     CIDiags.insert(CIDiags.end(),
                    std::make_move_iterator(SpecDiags.begin()),
                    std::make_move_iterator(SpecDiags.end()));

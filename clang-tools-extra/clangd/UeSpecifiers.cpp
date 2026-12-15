@@ -10,6 +10,11 @@
 #include "CodeComplete.h"
 #include "Diagnostics.h"
 #include "SourceCode.h"
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/Decl.h"
+#include "clang/AST/DeclCXX.h"
+#include "clang/AST/Type.h"
+#include "clang/Basic/SourceManager.h"
 #include "support/Markup.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/raw_ostream.h"
@@ -659,6 +664,86 @@ bool hasSpec(const std::vector<SpecUse> &Uses, llvm::StringRef Canon) {
   return false;
 }
 
+//===----------------------------------------------------------------------===//
+// AST-assisted checks (type-dependent UHT rules)
+//===----------------------------------------------------------------------===//
+
+/// Collect VarDecl/FieldDecl begin offsets (byte offsets into the main
+/// file) for every declarator in the TU, sorted by offset.
+void collectMainFileDecls(
+    const DeclContext *DC, const SourceManager &SM,
+    std::vector<std::pair<uint32_t, const DeclaratorDecl *>> &Out) {
+  for (const Decl *D : DC->decls()) {
+    const DeclaratorDecl *DD = dyn_cast<DeclaratorDecl>(D);
+    if (DD && DD->getBeginLoc().isValid() &&
+        SM.isWrittenInMainFile(DD->getBeginLoc()))
+      Out.push_back({SM.getFileOffset(DD->getBeginLoc()), DD});
+    if (const auto *ND = dyn_cast<NamespaceDecl>(D))
+      collectMainFileDecls(ND, SM, Out);
+    else if (const auto *RD = dyn_cast<RecordDecl>(D))
+      collectMainFileDecls(RD, SM, Out);
+    else if (const auto *FD = dyn_cast<FunctionDecl>(D)) {
+      if (FD->hasBody())
+        collectMainFileDecls(FD, SM, Out);
+    } else if (const auto *LD = dyn_cast<LinkageSpecDecl>(D))
+      collectMainFileDecls(LD, SM, Out);
+  }
+}
+
+/// The declarator immediately following a macro invocation's close paren —
+/// i.e. the member/function the UPROPERTY/UFUNCTION annotates.
+const DeclaratorDecl *
+declAfterOffset(const std::vector<std::pair<uint32_t, const DeclaratorDecl *>>
+                    &Decls,
+                size_t Offset) {
+  auto It = std::lower_bound(Decls.begin(), Decls.end(), (uint32_t)Offset,
+                             [](const auto &E, uint32_t V) {
+                               return E.first < V;
+                             });
+  return It != Decls.end() ? It->second : nullptr;
+}
+
+bool isTemplateNamed(const TemplateName &TN, llvm::StringRef Name) {
+  const auto *TD = TN.getAsTemplateDecl();
+  return TD && TD->getName() == Name;
+}
+
+/// Canonical class-template specialization with the given template name —
+/// covers `TMulticastDelegate<...>`/`TDynamicMulticastDelegate<...>` whose
+/// canonical type is a RecordType, not a TemplateSpecializationType.
+bool recordTemplateNamed(const CXXRecordDecl *RD, llvm::StringRef Name) {
+  const auto *CTSD = dyn_cast<ClassTemplateSpecializationDecl>(RD);
+  return CTSD && CTSD->getSpecializedTemplate()->getName() == Name;
+}
+
+bool isMulticastTemplateType(QualType T) {
+  QualType Canon = T.getCanonicalType();
+  if (const auto *TST = Canon->getAs<TemplateSpecializationType>())
+    if (isTemplateNamed(TST->getTemplateName(), "TMulticastDelegate") ||
+        isTemplateNamed(TST->getTemplateName(), "TDynamicMulticastDelegate"))
+      return true;
+  if (const auto *RD = Canon->getAsCXXRecordDecl())
+    if (recordTemplateNamed(RD, "TMulticastDelegate") ||
+        recordTemplateNamed(RD, "TDynamicMulticastDelegate"))
+      return true;
+  return false;
+}
+
+/// Does this type denote a multicast delegate? Covers both shapes UE
+/// generates: `TMulticastDelegate<...>` (typedef) and classes deriving
+/// from `TDynamicMulticastDelegate<...>` (DECLARE_DYNAMIC_MULTICAST_*).
+bool isMulticastDelegateType(QualType T) {
+  if (isMulticastTemplateType(T))
+    return true;
+  QualType Canon = T.getCanonicalType();
+  if (const auto *RD = Canon->getAsCXXRecordDecl()) {
+    for (const CXXBaseSpecifier &B : RD->bases())
+      if (isMulticastTemplateType(B.getType()))
+        return true;
+  }
+  return false;
+}
+
 } // namespace
 
 std::optional<UeSpecifierContext>
@@ -863,10 +948,11 @@ bool findTypeBody(llvm::StringRef Masked, const MacroSpan &Span,
 }
 
 /// Emit UHT-parity diagnostics for one macro invocation.
-void validateMacroUse(llvm::StringRef Contents, llvm::StringRef FileName,
-                      const MacroSpan &Span, llvm::StringRef Masked,
-                      const std::vector<MacroSpan> &AllSpans,
-                      std::vector<Diag> &Out) {
+void validateMacroUse(
+    llvm::StringRef Contents, llvm::StringRef FileName, const MacroSpan &Span,
+    llvm::StringRef Masked, const std::vector<MacroSpan> &AllSpans,
+    const std::vector<std::pair<uint32_t, const DeclaratorDecl *>> *Decls,
+    std::vector<Diag> &Out) {
   const std::vector<UhtSpec> &Table = specsForMacro(Span.Name);
   std::vector<SpecUse> Uses = parseSpecUses(Masked, Span, Table);
 
@@ -1018,6 +1104,21 @@ void validateMacroUse(llvm::StringRef Contents, llvm::StringRef FileName,
              "should be used instead",
              U.NameBegin, U.NameEnd);
     }
+    // BlueprintCallable/Assignable/AuthorityOnly require a multicast
+    // delegate property (UhtMulticastDelegateProperty is the only property
+    // kind that sets those caps in UHT).
+    if (Decls) {
+      for (const SpecUse &U : Uses) {
+        if (U.Canon != "BlueprintCallable" && U.Canon != "BlueprintAssignable" &&
+            U.Canon != "BlueprintAuthorityOnly")
+          continue;
+        if (const DeclaratorDecl *DD = declAfterOffset(*Decls, Span.CloseParen))
+          if (!isMulticastDelegateType(DD->getType()))
+            Err("'" + U.Written.str() +
+                    "' is only allowed on multicast delegate properties",
+                U.NameBegin, U.NameEnd);
+      }
+    }
   } else if (Span.Name == "UFUNCTION" || Span.Name == "UDELEGATE") {
     bool Net = hasSpec(Uses, "Client") || hasSpec(Uses, "Server") ||
                hasSpec(Uses, "NetMulticast") || hasSpec(Uses, "Remote") ||
@@ -1100,12 +1201,24 @@ void validateMacroUse(llvm::StringRef Contents, llvm::StringRef FileName,
 } // namespace
 
 std::vector<Diag>
-ueSpecifierDiagnostics(llvm::StringRef Contents, llvm::StringRef FileName) {
+ueSpecifierDiagnostics(llvm::StringRef Contents, llvm::StringRef FileName,
+                       const ASTContext *Ctx) {
   std::vector<Diag> Out;
   std::string Masked = maskNonCode(Contents);
   auto Spans = findSpecifierMacros(Masked);
+
+  // Index the TU's declarators once so type-dependent rules can find the
+  // member each UPROPERTY annotates.
+  std::vector<std::pair<uint32_t, const DeclaratorDecl *>> Decls;
+  const ASTContext *UseCtx = Ctx;
+  if (UseCtx) {
+    collectMainFileDecls(UseCtx->getTranslationUnitDecl(),
+                         UseCtx->getSourceManager(), Decls);
+    std::sort(Decls.begin(), Decls.end());
+  }
   for (const MacroSpan &Span : Spans)
-    validateMacroUse(Contents, FileName, Span, Masked, Spans, Out);
+    validateMacroUse(Contents, FileName, Span, Masked, Spans,
+                     UseCtx ? &Decls : nullptr, Out);
   return Out;
 }
 
