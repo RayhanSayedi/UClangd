@@ -451,7 +451,7 @@ UeSpecifierContext analyzeArgs(llvm::StringRef Masked,
                 break;
             }
           }
-          if (IsMeta && Offset > I && Offset < K) {
+          if (IsMeta && Offset > I && Offset <= K) {
             MetaOpen = I;
             MetaClose = K;
             break;
@@ -471,7 +471,7 @@ UeSpecifierContext analyzeArgs(llvm::StringRef Masked,
   // outer parens.
   size_t Lo = Span.OpenParen + 1;
   if (MetaOpen != llvm::StringRef::npos && Offset > MetaOpen &&
-      Offset < MetaClose) {
+      Offset <= MetaClose) {
     Ctx.InMeta = true;
     Lo = MetaOpen + 1;
     (void)MetaClose;
@@ -1046,7 +1046,9 @@ detectUeSpecifierContext(llvm::StringRef Contents, Position Pos) {
   // Innermost span strictly containing the offset.
   const MacroSpan *Best = nullptr;
   for (const MacroSpan &S : Spans) {
-    if (*Offset > S.OpenParen && *Offset < S.CloseParen &&
+    // `<= CloseParen`: a cursor parked just before the closing ')' (the
+    // common `UPROPERTY(|)` / `..., |)` case) is still inside the arg list.
+    if (*Offset > S.OpenParen && *Offset <= S.CloseParen &&
         (!Best || (S.CloseParen - S.OpenParen) <
                        (Best->CloseParen - Best->OpenParen)))
       Best = &S;
