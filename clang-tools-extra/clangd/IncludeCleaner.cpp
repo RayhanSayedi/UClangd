@@ -206,7 +206,10 @@ std::vector<Diag> generateUnusedIncludeDiagnostics(
     D.Source = Diag::DiagSource::Clangd;
     D.File = FileName;
     D.InsideMainFile = true;
-    D.Severity = DiagnosticsEngine::Warning;
+    // Remark (LSP Hint) rather than Warning: the Unnecessary tag already
+    // fades the line, and a hint severity adds no squiggle — unused
+    // includes are stylistic, not actionable errors.
+    D.Severity = DiagnosticsEngine::Remark;
     D.Tags.push_back(Unnecessary);
     D.Range = rangeTillEOL(Code, Inc->HashOffset);
     // FIXME(kirillbobyrev): Removing inclusion might break the code if the
