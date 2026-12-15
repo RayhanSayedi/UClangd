@@ -665,6 +665,21 @@ buildPreamble(PathRef FileName, CompilerInvocation CI,
       Stats ? TimedFS : StatCacheFS, std::make_shared<PCHContainerOperations>(),
       StoreInMemory, /*StoragePath=*/"", CapturedInfo);
 
+  // A stale or clang-version-mismatched implicit PCH fails BeginSourceFile.
+  // Drop it and rebuild once without — the TU still gets correct (slower)
+  // results instead of a hard failure.
+  if (!BuiltPreamble &&
+      !CI.getPreprocessorOpts().ImplicitPCHInclude.empty()) {
+    log("Preamble build failed with implicit PCH {0}; retrying without it",
+        CI.getPreprocessorOpts().ImplicitPCHInclude);
+    CI.getPreprocessorOpts().ImplicitPCHInclude.clear();
+    BuiltPreamble = PrecompiledPreamble::Build(
+        CI, ContentsBuffer.get(), Bounds, *PreambleDiagsEngine,
+        Stats ? TimedFS : StatCacheFS,
+        std::make_shared<PCHContainerOperations>(), StoreInMemory,
+        /*StoragePath=*/"", CapturedInfo);
+  }
+
   PreambleTimer.stopTimer();
 
   // We have to setup DiagnosticConsumer that will be alife

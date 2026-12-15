@@ -373,14 +373,12 @@ cleanRspArgs(const std::vector<std::string> &Raw, StringRef EngineSourceDir) {
           Out.push_back(Ours);
           continue;
         }
-      } else {
-        const char *Env = ::getenv("UCLANGD_UE_PCH");
-        if (Env && *Env == '1' && llvm::sys::fs::exists(Pch)) {
-          // Passthrough of an already-.pch path.
-          Out.push_back("-include-pch");
-          Out.push_back(Pch);
-          continue;
-        }
+      } else if (!IsGch && llvm::sys::fs::exists(Pch) &&
+                 llvm::sys::path::extension(Pch) == ".pch") {
+        // Already a .pch path (e.g. from a rewritten managed rsp).
+        Out.push_back("-include-pch");
+        Out.push_back(Pch);
+        continue;
       }
       if (IsGch) {
         std::string Src = Pch.substr(0, Pch.size() - 4);
