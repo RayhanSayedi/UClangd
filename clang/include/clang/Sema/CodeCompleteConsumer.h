@@ -354,6 +354,11 @@ private:
   ///     using a::^;
   bool IsUsingDeclaration;
 
+  /// Whether the completion happens while entering a new declaration
+  /// context, e.g. the declarator-id of an out-of-class member definition
+  /// (`void A::foo`). Set for qualified-id completions only.
+  bool EnteringContext = false;
+
   /// The type that would prefer to see at this point (e.g., the type
   /// of an initializer or function parameter).
   QualType PreferredType;
@@ -391,6 +396,9 @@ public:
 
   bool isUsingDeclaration() const { return IsUsingDeclaration; }
   void setIsUsingDeclaration(bool V) { IsUsingDeclaration = V; }
+
+  bool isEnteringContext() const { return EnteringContext; }
+  void setEnteringContext(bool V) { EnteringContext = V; }
 
   /// Retrieve the kind of code-completion context.
   Kind getKind() const { return CCKind; }

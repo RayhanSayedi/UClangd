@@ -286,8 +286,13 @@ bool Parser::ParseOptionalCXXScopeSpecifier(
         cutOffParsing();
         // Code completion for a nested-name-specifier, where the code
         // completion token follows the '::'.
+        // Disambiguation is set when parsing a declarator's scope specifier
+        // (e.g. the tentative member-pointer pass in ParseDeclaratorInternal):
+        // the qualified-id may name a declarator-id, so treat it as entering
+        // a declaration context for completion purposes.
         Actions.CodeCompletion().CodeCompleteQualifiedId(
-            getCurScope(), SS, EnteringContext, InUsingDeclaration,
+            getCurScope(), SS, EnteringContext || Disambiguation,
+            InUsingDeclaration,
             ObjectType.get(), SavedType.get(SS.getBeginLoc()));
         // Include code completion token into the range of the scope otherwise
         // when we try to annotate the scope tokens the dangling code completion
