@@ -2705,70 +2705,6 @@ CodeCompleteResult codeComplete(PathRef FileName, Position Pos,
                                     ParseInput});
 }
 
-// When the caret sits inside a template-argument list belonging to a call
-// (`Foo<A, |>(...)`), Sema's code-complete context is template-argument
-// completion, which produces degenerate signatures with no parameter list.
-// Relocate the offset to just inside the call's parens so signature help
-// describes the call itself. Returns the new offset, or std::nullopt.
-std::optional<size_t>
-relocateSignatureHelpOffset(llvm::StringRef Content, size_t Offset) {
-  auto IsSpace = [](char C) {
-    return C == ' ' || C == '\t' || C == '\n' || C == '\r';
-  };
-  // Collect unmatched '<' positions scanning backwards from the caret,
-  // innermost first. Bail on tokens that end any plausible template-arg
-  // context.
-  llvm::SmallVector<size_t, 4> OpenAngles;
-  int Depth = 0;
-  for (size_t I = Offset; I-- > 0;) {
-    char C = Content[I];
-    if (C == '(' || C == ')' || C == ';' || C == '{' || C == '}' ||
-        C == '=')
-      break;
-    if (C == '>')
-      ++Depth;
-    else if (C == '<') {
-      if (Depth > 0)
-        --Depth;
-      else
-        OpenAngles.push_back(I);
-    }
-  }
-  for (size_t Open : OpenAngles) {
-    // Forward-match this '<' to its '>', skipping strings/chars.
-    int D = 1;
-    size_t J = Open + 1;
-    char Str = 0;
-    for (; J < Content.size(); ++J) {
-      char C = Content[J];
-      if (Str) {
-        if (C == '\\')
-          ++J;
-        else if (C == Str)
-          Str = 0;
-        continue;
-      }
-      if (C == '"' || C == '\'') {
-        Str = C;
-        continue;
-      }
-      if (C == '<')
-        ++D;
-      else if (C == '>' && --D == 0)
-        break;
-    }
-    if (J >= Content.size())
-      continue;
-    // The template-arg list only belongs to a call when '(' follows.
-    size_t K = J + 1;
-    while (K < Content.size() && IsSpace(Content[K]))
-      ++K;
-    if (K < Content.size() && Content[K] == '(')
-      return K + 1;
-  }
-  return std::nullopt;
-}
-
 SignatureHelp signatureHelp(PathRef FileName, Position Pos,
                             const PreambleData &Preamble,
                             const ParseInputs &ParseInput,
@@ -2778,9 +2714,6 @@ SignatureHelp signatureHelp(PathRef FileName, Position Pos,
     elog("Signature help position was invalid {0}", Offset.takeError());
     return SignatureHelp();
   }
-  size_t Off = *Offset;
-  if (auto Relocated = relocateSignatureHelpOffset(ParseInput.Contents, Off))
-    Off = *Relocated;
   SignatureHelp Result;
   clang::CodeCompleteOptions Options;
   Options.IncludeGlobals = false;
@@ -2791,7 +2724,7 @@ SignatureHelp signatureHelp(PathRef FileName, Position Pos,
       std::make_unique<SignatureHelpCollector>(Options, DocumentationFormat,
                                                ParseInput.Index, Result),
       Options,
-      {FileName, Off, Preamble,
+      {FileName, *Offset, Preamble,
        PreamblePatch::createFullPatch(FileName, ParseInput, Preamble),
        ParseInput});
   return Result;
