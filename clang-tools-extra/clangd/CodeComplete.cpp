@@ -573,11 +573,24 @@ private:
     if (IsUsingDeclaration)
       return "";
     auto *Snippet = onlyValue<&BundledEntry::SnippetSuffix>();
-    if (!Snippet)
-      // All bundles are function calls.
+    if (!Snippet) {
+      // Overloads disagree on the signature. All bundles are function calls.
+      // Prefer a snippet carrying an explicit template argument list
+      // (`Cast<${1:T}>(...)`, `GetSubsystem<${1:T}>()`): the user must type
+      // those arguments anyway, and dropping them produces a call that can
+      // never compile. Fall back to bare parens for non-template overloads,
+      // where signature help is the better disambiguator.
       // FIXME(ibiryukov): sometimes add template arguments to a snippet, e.g.
       // we need to complete 'forward<$1>($0)'.
-      return None ? "" : (Open ? "(" : "($0)");
+      for (const auto &E : Bundled) {
+        if (E.SnippetSuffix.find('<') != std::string::npos) {
+          Snippet = &E.SnippetSuffix;
+          break;
+        }
+      }
+      if (!Snippet)
+        return None ? "" : (Open ? "(" : "($0)");
+    }
 
     if (Snippet->empty())
       return "";

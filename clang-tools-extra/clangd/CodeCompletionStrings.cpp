@@ -142,6 +142,19 @@ void getSignature(const CodeCompletionString &CCS, std::string *Signature,
   bool HadInformativeChunks = false;
 
   std::optional<unsigned> TruncateSnippetAt;
+
+  // Snippet indentation: clangd patterns are brace-based blocks
+  // (`if (c)\n{\n<body>\n}`). Track brace depth and emit one tab per level
+  // at the start of each new line inside a block, so the body lands one
+  // indent deeper than the braces (clients preserve relative indentation).
+  unsigned BraceDepth = 0;
+  bool AtLineStart = false;
+  auto EmitIndent = [&](unsigned Depth) {
+    for (unsigned I = 0; I < Depth; ++I)
+      *Snippet += '\t';
+    AtLineStart = false;
+  };
+
   for (const auto &Chunk : CCS) {
     // Informative qualifier chunks only clutter completion results, skip
     // them.
@@ -209,6 +222,8 @@ void getSignature(const CodeCompletionString &CCS, std::string *Signature,
       }
       break;
     case CodeCompletionString::CK_Text:
+      if (AtLineStart && BraceDepth > 0)
+        EmitIndent(BraceDepth);
       *Signature += Chunk.Text;
       *Snippet += Chunk.Text;
       break;
@@ -218,6 +233,8 @@ void getSignature(const CodeCompletionString &CCS, std::string *Signature,
       appendOptionalChunk(*Chunk.Optional, Signature);
       break;
     case CodeCompletionString::CK_Placeholder:
+      if (AtLineStart && BraceDepth > 0)
+        EmitIndent(BraceDepth);
       *Signature += Chunk.Text;
       ++SnippetArg;
       if (SnippetArg == CursorSnippetArg) {
@@ -257,8 +274,6 @@ void getSignature(const CodeCompletionString &CCS, std::string *Signature,
     case CodeCompletionString::CK_RightParen:
     case CodeCompletionString::CK_LeftBracket:
     case CodeCompletionString::CK_RightBracket:
-    case CodeCompletionString::CK_LeftBrace:
-    case CodeCompletionString::CK_RightBrace:
     case CodeCompletionString::CK_LeftAngle:
     case CodeCompletionString::CK_RightAngle:
     case CodeCompletionString::CK_Comma:
@@ -266,11 +281,31 @@ void getSignature(const CodeCompletionString &CCS, std::string *Signature,
     case CodeCompletionString::CK_SemiColon:
     case CodeCompletionString::CK_Equal:
     case CodeCompletionString::CK_HorizontalSpace:
+      if (AtLineStart && BraceDepth > 0)
+        EmitIndent(BraceDepth);
       *Signature += Chunk.Text;
       *Snippet += Chunk.Text;
       break;
+    case CodeCompletionString::CK_LeftBrace:
+      if (AtLineStart && BraceDepth > 0)
+        EmitIndent(BraceDepth);
+      *Signature += Chunk.Text;
+      *Snippet += Chunk.Text;
+      ++BraceDepth;
+      break;
+    case CodeCompletionString::CK_RightBrace:
+      // Closing brace dedents: it sits at the enclosing block's level.
+      if (AtLineStart) {
+        EmitIndent(BraceDepth > 0 ? BraceDepth - 1 : 0);
+      }
+      *Signature += Chunk.Text;
+      *Snippet += Chunk.Text;
+      if (BraceDepth > 0)
+        --BraceDepth;
+      break;
     case CodeCompletionString::CK_VerticalSpace:
       *Snippet += Chunk.Text;
+      AtLineStart = true;
       // Don't even add a space to the signature.
       break;
     }

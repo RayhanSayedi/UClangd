@@ -1072,26 +1072,34 @@ struct UeCompilationDatabase::Impl {
         File);
   }
 
-  /// Synthesize a command for a TU absent from the CDB (engine sources)
-  /// when a same-named .o.rsp exists under an engine Intermediate tree.
+  /// Synthesize a command for a TU absent from the CDB (engine sources, or
+  /// project files whose path changed since UBT last generated the DB) when
+  /// a same-named .o.rsp exists under an Intermediate/Build tree. Project
+  /// TUs match by file basename — UBT names .o.rsp after the TU, so a
+  /// moved/renamed file still resolves to its module's flags.
   std::optional<tooling::CompileCommand>
   synthesizeCommand(StringRef File) const {
     if (!isSourceFileName(llvm::sys::path::filename(File)))
       return std::nullopt;
-    std::string EngineRoot = findEngineRoot(File);
-    if (EngineRoot.empty())
-      return std::nullopt;
     std::string RspPath = findRspForFile(File);
     if (RspPath.empty())
       return std::nullopt;
-    std::string EngineSrc = engineSourceDir(EngineRoot);
     std::vector<std::string> Raw = loadRspArgs(RspPath);
     if (Raw.empty())
       return std::nullopt;
+    // UBT compiles every TU (project and engine) with working directory
+    // <Engine>/Source. Engine files carry /Engine/ in their path; for
+    // project files detect the root from absolute paths inside the rsp.
+    std::string EngineRoot = findEngineRoot(File);
+    if (EngineRoot.empty())
+      EngineRoot = detectEngineRoot(Raw, File);
+    std::string EngineSrc = engineSourceDir(EngineRoot);
     std::vector<std::string> Clean = cleanRspArgs(Raw, EngineSrc);
 
     tooling::CompileCommand Cmd;
-    Cmd.Directory = EngineSrc;
+    Cmd.Directory = EngineSrc.empty()
+                        ? llvm::sys::path::parent_path(RspPath).str()
+                        : EngineSrc;
     Cmd.Filename = File.str();
     Cmd.CommandLine.push_back(Argv0.empty() ? "clang++" : Argv0);
     for (const std::string &A : Clean)
@@ -1133,7 +1141,9 @@ UeCompilationDatabase::getCompileCommands(llvm::StringRef FilePath) const {
       UeImpl->injectGenStubs(Cmd, FilePath);
     }
   } else if (auto Synth = UeImpl->synthesizeCommand(FilePath)) {
-    Result.push_back(std::move(*Synth));
+    auto Cmd = std::move(*Synth);
+    UeImpl->injectGenStubs(Cmd, FilePath);
+    Result.push_back(std::move(Cmd));
   }
 
   {
