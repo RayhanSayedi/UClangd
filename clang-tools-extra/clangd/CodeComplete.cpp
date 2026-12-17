@@ -571,9 +571,13 @@ float overloadFitness(const CodeCompletionResult &R, ASTContext &Ctx,
       } else {
         // Pointer/reference returns whose pointees are in the same
         // hierarchy are plausible (derived-to-base assignments).
+        // isDerivedFrom() walks base specifiers, which only exist on
+        // definitions — a forward-declared record would crash it.
         const CXXRecordDecl *RR = RP->getAsCXXRecordDecl();
         const CXXRecordDecl *ER = EP->getAsCXXRecordDecl();
-        if (RR && ER && (RR->isDerivedFrom(ER) || ER->isDerivedFrom(RR)))
+        const CXXRecordDecl *RRD = RR ? RR->getDefinition() : nullptr;
+        const CXXRecordDecl *ERD = ER ? ER->getDefinition() : nullptr;
+        if (RRD && ERD && (RRD->isDerivedFrom(ERD) || ERD->isDerivedFrom(RRD)))
           Score += 1.5f;
       }
     }
