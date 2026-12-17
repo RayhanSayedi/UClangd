@@ -1679,6 +1679,48 @@ private:
       if (Open != std::string::npos)
         Signature.label.insert(Open, TemplateHead);
     }
+    // In template-argument context, or when the call can't be resolved
+    // (e.g. `Cast<A|>(` while the type is still being typed), the
+    // completion string carries no parameter chunks and the label shows
+    // `Name()`. Synthesize the parameter list from the decl so the popup
+    // still describes the call's signature.
+    const FunctionDecl *FuncDecl = Candidate.getFunction();
+    if (!FuncDecl &&
+        Candidate.getKind() ==
+            CodeCompleteConsumer::OverloadCandidate::CK_Template) {
+      // Template-argument completion context yields the template itself;
+      // resolve the function decl for its parameter list.
+      if (const auto *FTD =
+              dyn_cast<FunctionTemplateDecl>(Candidate.getTemplate()))
+        FuncDecl = FTD->getTemplatedDecl();
+    }
+    if (FuncDecl && FuncDecl->getNumParams() > 0) {
+      // The label may show `Name()` even though the decl has parameters:
+      // template-arg context records the *template* parameters instead of
+      // call parameters. Detect the empty parens textually.
+      auto Open = Signature.label.find('(');
+      if (Open != std::string::npos &&
+          Signature.label.find(')', Open) == Open + 1) {
+        Signature.label.erase(Open + 1, 1);
+        // Drop parameter entries recorded for template args — they don't
+        // describe call arguments.
+        Signature.parameters.clear();
+        bool First = true;
+        for (const ParmVarDecl *P : FuncDecl->parameters()) {
+          if (!First)
+            Signature.label += ", ";
+          First = false;
+          std::string Text = P->getType().getAsString();
+          std::string Name = P->getName().str();
+          if (!Name.empty()) {
+            char Last = Text.empty() ? ' ' : Text.back();
+            Text += (Last == '*' || Last == '&') ? Name : " " + Name;
+          }
+          processParameterChunk(Text, Signature);
+        }
+        Signature.label += ')';
+      }
+    }
     if (ReturnType) {
       // Keep the label focused on the signature itself: simple return
       // types (`-> T *`, `-> void`) stay, but template-ids and deduced
@@ -2776,6 +2818,58 @@ relocateSignatureHelpOffset(llvm::StringRef Content, size_t Offset) {
   return std::nullopt;
 }
 
+static bool isSignatureHelpSpace(char C) {
+  return C == ' ' || C == '\t' || C == '\n' || C == '\r';
+}
+
+// Inverse of relocateSignatureHelpOffset: the caret sits inside the
+// parens of `Name<...>(...)` but the template args are invalid (still
+// being typed), so the call can't be resolved and signature help returns
+// nothing. Returns an offset inside the template-arg list, where Sema's
+// template-argument completion context yields the function template
+// candidates (rendered with synthesized parameter lists).
+std::optional<size_t>
+relocateSignatureHelpOffsetToTemplateArgs(llvm::StringRef Content,
+                                          size_t Offset) {
+  // Innermost unmatched '(' before the caret.
+  int Depth = 0;
+  size_t Open = Content.size();
+  for (size_t I = Offset; I-- > 0;) {
+    char C = Content[I];
+    if (C == ')')
+      ++Depth;
+    else if (C == '(') {
+      if (Depth == 0) {
+        Open = I;
+        break;
+      }
+      --Depth;
+    }
+  }
+  if (Open == Content.size())
+    return std::nullopt;
+  // Optional whitespace, then '>' closing the template-arg list.
+  size_t J = Open;
+  while (J > 0 && isSignatureHelpSpace(Content[J - 1]))
+    --J;
+  if (J == 0 || Content[J - 1] != '>')
+    return std::nullopt;
+  size_t CloseAngle = J - 1;
+  // Match '<' backwards.
+  int D = 0;
+  for (size_t K = CloseAngle; K-- > 0;) {
+    char C = Content[K];
+    if (C == '>')
+      ++D;
+    else if (C == '<') {
+      if (D == 0)
+        return K + 1;
+      --D;
+    }
+  }
+  return std::nullopt;
+}
+
 SignatureHelp signatureHelp(PathRef FileName, Position Pos,
                             const PreambleData &Preamble,
                             const ParseInputs &ParseInput,
@@ -2786,21 +2880,45 @@ SignatureHelp signatureHelp(PathRef FileName, Position Pos,
     return SignatureHelp();
   }
   size_t Off = *Offset;
-  if (auto Relocated = relocateSignatureHelpOffset(ParseInput.Contents, Off))
-    Off = *Relocated;
-  SignatureHelp Result;
+  // Caret inside `Name<...>(`: query the call context (inside the parens)
+  // so signatures carry real parameter lists.
+  auto IntoParens = relocateSignatureHelpOffset(ParseInput.Contents, Off);
+  size_t Primary = IntoParens ? *IntoParens : Off;
+
   clang::CodeCompleteOptions Options;
   Options.IncludeGlobals = false;
   Options.IncludeMacros = false;
   Options.IncludeCodePatterns = false;
   Options.IncludeBriefComments = false;
-  semaCodeComplete(
-      std::make_unique<SignatureHelpCollector>(Options, DocumentationFormat,
-                                               ParseInput.Index, Result),
-      Options,
-      {FileName, Off, Preamble,
-       PreamblePatch::createFullPatch(FileName, ParseInput, Preamble),
-       ParseInput});
+
+  auto RunAt = [&](size_t At) {
+    SignatureHelp Result;
+    semaCodeComplete(
+        std::make_unique<SignatureHelpCollector>(Options, DocumentationFormat,
+                                                 ParseInput.Index, Result),
+        Options,
+        {FileName, At, Preamble,
+         PreamblePatch::createFullPatch(FileName, ParseInput, Preamble),
+         ParseInput});
+    return Result;
+  };
+
+  SignatureHelp Result = RunAt(Primary);
+  if (Result.signatures.empty()) {
+    // The primary context produced nothing — typical while template args
+    // are invalid (`Cast<A|>`): the call can't be resolved in call
+    // context, and template-arg context yields the candidates instead.
+    // Try the alternate context so the popup keeps showing overloads.
+    size_t Alt = Off;
+    if (!IntoParens) {
+      if (auto IntoArgs =
+              relocateSignatureHelpOffsetToTemplateArgs(ParseInput.Contents,
+                                                        Off))
+        Alt = *IntoArgs;
+    }
+    if (Alt != Primary)
+      Result = RunAt(Alt);
+  }
   return Result;
 }
 
