@@ -1702,9 +1702,10 @@ private:
       if (Open != std::string::npos &&
           Signature.label.find(')', Open) == Open + 1) {
         Signature.label.erase(Open + 1, 1);
-        // Drop parameter entries recorded for template args — they don't
-        // describe call arguments.
-        Signature.parameters.clear();
+        // Keep the parameter entries already recorded — in template-arg
+        // context they describe the template arguments (`typename T`),
+        // which is what activeParameter highlights while editing `<>`.
+        // The synthesized call parameters are appended after them.
         bool First = true;
         for (const ParmVarDecl *P : FuncDecl->parameters()) {
           if (!First)
@@ -2828,7 +2829,8 @@ static bool isSignatureHelpSpace(char C) {
 // nothing. Returns an offset inside the template-arg list, where Sema's
 // template-argument completion context yields the function template
 // candidates (rendered with synthesized parameter lists).
-std::optional<size_t>
+// Returns {offset inside the template-arg list, offset of the call's '('}.
+std::optional<std::pair<size_t, size_t>>
 relocateSignatureHelpOffsetToTemplateArgs(llvm::StringRef Content,
                                           size_t Offset) {
   // Innermost unmatched '(' before the caret.
@@ -2863,11 +2865,42 @@ relocateSignatureHelpOffsetToTemplateArgs(llvm::StringRef Content,
       ++D;
     else if (C == '<') {
       if (D == 0)
-        return K + 1;
+        return std::pair<size_t, size_t>{K + 1, Open};
       --D;
     }
   }
   return std::nullopt;
+}
+
+// Index of the call argument containing `Caret`: top-level commas between
+// the '(' at OpenParen and the caret.
+unsigned signatureHelpArgIndex(llvm::StringRef Content, size_t OpenParen,
+                                size_t Caret) {
+  int Depth = 0;
+  unsigned Commas = 0;
+  char Str = 0;
+  for (size_t I = OpenParen + 1; I < Caret && I < Content.size(); ++I) {
+    char C = Content[I];
+    if (Str) {
+      if (C == '\\')
+        ++I;
+      else if (C == Str)
+        Str = 0;
+      continue;
+    }
+    if (C == '"' || C == '\'') {
+      Str = C;
+      continue;
+    }
+    if (C == '<' || C == '(' || C == '[' || C == '{')
+      ++Depth;
+    else if (C == '>' || C == ')' || C == ']' || C == '}') {
+      if (Depth > 0)
+        --Depth;
+    } else if (C == ',' && Depth == 0)
+      ++Commas;
+  }
+  return Commas;
 }
 
 SignatureHelp signatureHelp(PathRef FileName, Position Pos,
@@ -2910,14 +2943,43 @@ SignatureHelp signatureHelp(PathRef FileName, Position Pos,
     // context, and template-arg context yields the candidates instead.
     // Try the alternate context so the popup keeps showing overloads.
     size_t Alt = Off;
+    size_t CallOpenParen = ParseInput.Contents.size();
     if (!IntoParens) {
-      if (auto IntoArgs =
-              relocateSignatureHelpOffsetToTemplateArgs(ParseInput.Contents,
-                                                        Off))
-        Alt = *IntoArgs;
+      if (auto IntoArgs = relocateSignatureHelpOffsetToTemplateArgs(
+              ParseInput.Contents, Off)) {
+        Alt = IntoArgs->first;
+        CallOpenParen = IntoArgs->second;
+      }
     }
-    if (Alt != Primary)
+    if (Alt != Primary) {
       Result = RunAt(Alt);
+      if (CallOpenParen != ParseInput.Contents.size() &&
+          !Result.signatures.empty()) {
+        // Caret is inside the parens but we answered from template-arg
+        // context: parameters[] = [template args..., call params...].
+        // Point activeParameter at the call argument being edited.
+        unsigned ArgIdx = signatureHelpArgIndex(ParseInput.Contents,
+                                                 CallOpenParen, Off);
+        auto ActiveIdx = std::max<int>(
+            0, std::min<int>(Result.activeSignature,
+                             Result.signatures.size() - 1));
+        auto &Active = Result.signatures[ActiveIdx];
+        if (!Active.parameters.empty()) {
+          // Count parameter entries located before the '(' in the label —
+          // those are the template arguments.
+          auto OpenLabel = Active.label.find('(');
+          unsigned OpenUnits = OpenLabel == std::string::npos
+                                   ? 0
+                                   : lspLength(Active.label.substr(0, OpenLabel));
+          unsigned TplCount = 0;
+          for (const auto &P : Active.parameters)
+            if (P.labelOffsets && P.labelOffsets->first < OpenUnits)
+              ++TplCount;
+          Result.activeParameter = static_cast<int>(std::min<unsigned>(
+              TplCount + ArgIdx, Active.parameters.size() - 1));
+        }
+      }
+    }
   }
   return Result;
 }
