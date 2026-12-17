@@ -1680,8 +1680,15 @@ private:
         Signature.label.insert(Open, TemplateHead);
     }
     if (ReturnType) {
-      Signature.label += " -> ";
-      Signature.label += ReturnType;
+      // Keep the label focused on the signature itself: simple return
+      // types (`-> T *`, `-> void`) stay, but template-ids and deduced
+      // types (`-> TCopyQualifiersFromTo_T<From, To> *`,
+      // `-> decltype(...)`) are noise — the parameter list is what
+      // distinguishes overloads.
+      if (std::string(ReturnType).find('<') == std::string::npos) {
+        Signature.label += " -> ";
+        Signature.label += ReturnType;
+      }
     }
     dlog("Signal for {0}: {1}", Signature, Signal);
     ScoredSignature Result;
