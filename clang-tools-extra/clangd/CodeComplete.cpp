@@ -859,60 +859,8 @@ private:
     auto *Snippet = onlyValue<&BundledEntry::SnippetSuffix>();
     if (!Snippet) {
       // Overloads disagree on the signature. All bundles are function calls.
-      // Pick the representative overload. Fitness (computed while Sema was
-      // alive: expected return type, undeduced template args, required
-      // params) decides first; index-sourced entries all have Fitness=0, so
-      // within a fitness epsilon we fall back to string-derived signals:
-      // genericParamScore prefers the "identity" overload shape
-      // (`From* Src`) over wrapped forms (`const TWeakObjectPtr<From>&`),
-      // then fewer parameters, then an explicit template argument list.
-      // This yields e.g. `Cast<${1:T}>(From *Src)` instead of bare `($0)`.
-      // FIXME(ibiryukov): sometimes add template arguments to a snippet, e.g.
-      // we need to complete 'forward<$1>($0)'.
-      const BundledEntry *Best = nullptr;
-      float BestFit = 0.f;
-      for (const auto &E : Bundled) {
-        if (!Best || E.Fitness > BestFit) {
-          Best = &E;
-          BestFit = E.Fitness;
-        }
-      }
-      if (Best) {
-        Snippet = &Best->SnippetSuffix;
-        // Tight near-tie window (fitness differences below ~0.1 are noise —
-        // a param count or undeduced-arg difference): prefer the overload
-        // whose parameters are direct template params (`From* Src`) over
-        // wrapped forms, then fewer parameters. This is what fixes
-        // index-sourced bundles, where every entry has Fitness=0.
-        const BundledEntry *BestNear = Best;
-        int BestGen = genericParamScore(Best->Signature, Best->ReturnType);
-        int BestParams = paramCount(Best->Signature);
-        for (const auto &E : Bundled) {
-          if (E.Fitness < BestFit - 0.1f || &E == Best ||
-              E.SnippetSuffix.empty())
-            continue;
-          int Gen = genericParamScore(E.Signature, E.ReturnType);
-          int Params = paramCount(E.Signature);
-          if (Gen > BestGen || (Gen == BestGen && Params < BestParams)) {
-            BestNear = &E;
-            BestGen = Gen;
-            BestParams = Params;
-          }
-        }
-        Snippet = &BestNear->SnippetSuffix;
-        // Wider epsilon (0.5 — e.g. SpawnActor's non-template vs template
-        // overloads): prefer a suffix carrying an explicit template
-        // argument list, since those arguments must be typed anyway.
-        if (Snippet->find('<') == std::string::npos) {
-          for (const auto &E : Bundled) {
-            if (E.Fitness >= BestFit - 0.5f &&
-                E.SnippetSuffix.find('<') != std::string::npos) {
-              Snippet = &E.SnippetSuffix;
-              break;
-            }
-          }
-        }
-      }
+      if (const BundledEntry *Rep = pickRepresentative())
+        Snippet = &Rep->SnippetSuffix;
       if (!Snippet)
         return None ? "" : (Open ? "(" : "($0)");
     }
@@ -990,9 +938,72 @@ private:
     return *Snippet;
   }
 
+  /// Pick the representative overload for bundles whose members disagree on
+  /// snippet/signature. Fitness (computed while Sema was alive: expected
+  /// return type, undeduced template args, required params) decides first;
+  /// index-sourced entries all have Fitness=0, so within a fitness epsilon
+  /// we fall back to string-derived signals: genericParamScore prefers the
+  /// "identity" overload shape (`From* Src`) over wrapped forms
+  /// (`const TWeakObjectPtr<From>&`), then fewer parameters, then an
+  /// explicit template argument list. This yields e.g.
+  /// `Cast<${1:T}>(From *Src)` instead of bare `($0)`.
+  /// FIXME(ibiryukov): sometimes add template arguments to a snippet, e.g.
+  /// we need to complete 'forward<$1>($0)'.
+  const BundledEntry *pickRepresentative() const {
+    const BundledEntry *Best = nullptr;
+    float BestFit = 0.f;
+    for (const auto &E : Bundled) {
+      if (!Best || E.Fitness > BestFit) {
+        Best = &E;
+        BestFit = E.Fitness;
+      }
+    }
+    if (!Best)
+      return nullptr;
+    // Tight near-tie window (fitness differences below ~0.1 are noise —
+    // a param count or undeduced-arg difference): prefer the overload
+    // whose parameters are direct template params (`From* Src`) over
+    // wrapped forms, then fewer parameters. This is what fixes
+    // index-sourced bundles, where every entry has Fitness=0.
+    const BundledEntry *BestNear = Best;
+    int BestGen = genericParamScore(Best->Signature, Best->ReturnType);
+    int BestParams = paramCount(Best->Signature);
+    for (const auto &E : Bundled) {
+      if (E.Fitness < BestFit - 0.1f || &E == Best ||
+          E.SnippetSuffix.empty())
+        continue;
+      int Gen = genericParamScore(E.Signature, E.ReturnType);
+      int Params = paramCount(E.Signature);
+      if (Gen > BestGen || (Gen == BestGen && Params < BestParams)) {
+        BestNear = &E;
+        BestGen = Gen;
+        BestParams = Params;
+      }
+    }
+    // Wider epsilon (0.5 — e.g. SpawnActor's non-template vs template
+    // overloads): prefer an entry whose suffix carries an explicit
+    // template argument list, since those arguments must be typed anyway.
+    if (BestNear->SnippetSuffix.find('<') == std::string::npos) {
+      for (const auto &E : Bundled) {
+        if (E.Fitness >= BestFit - 0.5f &&
+            E.SnippetSuffix.find('<') != std::string::npos) {
+          BestNear = &E;
+          break;
+        }
+      }
+    }
+    return BestNear;
+  }
+
   std::string summarizeSignature() const {
     if (auto *Signature = onlyValue<&BundledEntry::Signature>())
       return *Signature;
+    // Overloads disagree: show the representative overload's signature so
+    // the completion row displays what accepting it will insert, e.g.
+    // `Cast` -> `<typename To>(From *Src)` instead of `(…)`.
+    if (const BundledEntry *Rep = pickRepresentative())
+      if (!Rep->Signature.empty())
+        return Rep->Signature;
     // All bundles are function calls.
     return "(…)";
   }
@@ -1447,7 +1458,8 @@ public:
           Candidate, *CCS,
           Candidate.getFunction()
               ? getDeclComment(S.getASTContext(), *Candidate.getFunction())
-              : ""));
+              : "",
+          S.getASTContext()));
     }
 
     // Sema does not load the docs from the preamble, so we need to fetch extra
@@ -1573,10 +1585,51 @@ private:
   // CompletionString.h.
   ScoredSignature processOverloadCandidate(const OverloadCandidate &Candidate,
                                            const CodeCompletionString &CCS,
-                                           llvm::StringRef DocComment) const {
+                                           llvm::StringRef DocComment,
+                                           ASTContext &Ctx) const {
     SignatureInformation Signature;
     SignatureQualitySignals Signal;
     const char *ReturnType = nullptr;
+
+    // Surface the template arguments the caller must write: parameters
+    // that cannot be deduced from the signature get a `<typename T>` head,
+    // matching what completion snippets insert (same deduced-param logic).
+    // Without this the label shows e.g. `Cast(From *Src) -> T *` where `T`
+    // is never introduced.
+    std::string TemplateHead;
+    if (const FunctionDecl *Func = Candidate.getFunction()) {
+      if (const auto *FTD = Func->getDescribedFunctionTemplate()) {
+        const TemplateParameterList *TPL = FTD->getTemplateParameters();
+        llvm::SmallBitVector Deduced(TPL->size());
+        Sema::MarkDeducedTemplateParameters(Ctx, FTD, Deduced);
+        for (unsigned I = 0; I < TPL->size(); ++I) {
+          if (Deduced.test(I))
+            continue;
+          const NamedDecl *P = TPL->getParam(I);
+          if (P->isTemplateParameterPack())
+            continue;
+          std::string Arg;
+          if (const auto *TTP = dyn_cast<TemplateTypeParmDecl>(P)) {
+            Arg = TTP->wasDeclaredWithTypename() ? "typename " : "class ";
+            Arg += TTP->getName();
+          } else if (const auto *NTTP =
+                         dyn_cast<NonTypeTemplateParmDecl>(P)) {
+            Arg = NTTP->getType().getAsString() + " " +
+                  NTTP->getName().str();
+          } else if (isa<TemplateTemplateParmDecl>(P)) {
+            Arg = P->getName();
+          }
+          if (Arg.empty() || Arg.back() == ' ')
+            continue;
+          if (!TemplateHead.empty())
+            TemplateHead += ", ";
+          TemplateHead += Arg;
+        }
+        if (!TemplateHead.empty())
+          TemplateHead = "<" + TemplateHead + ">";
+      }
+    }
+    bool InsertedTemplateHead = TemplateHead.empty();
 
     markup::Document OverloadComment;
     parseDocumentation(formatDocumentation(CCS, DocComment), OverloadComment);
@@ -1585,6 +1638,15 @@ private:
 
     for (const auto &Chunk : CCS) {
       switch (Chunk.Kind) {
+      case CodeCompletionString::CK_LeftParen:
+        // Insert the template head between the function name and its
+        // parameter list, before parameter offsets are recorded.
+        if (!InsertedTemplateHead) {
+          Signature.label += TemplateHead;
+          InsertedTemplateHead = true;
+        }
+        Signature.label += Chunk.Text;
+        break;
       case CodeCompletionString::CK_ResultType:
         // A piece of text that describes the type of an entity or,
         // for functions and methods, the return type.
@@ -1609,6 +1671,13 @@ private:
         Signature.label += Chunk.Text;
         break;
       }
+    }
+    if (!InsertedTemplateHead) {
+      // No LeftParen chunk arrived (unexpected): fall back to inserting
+      // the template head textually before the parameter list.
+      auto Open = Signature.label.find('(');
+      if (Open != std::string::npos)
+        Signature.label.insert(Open, TemplateHead);
     }
     if (ReturnType) {
       Signature.label += " -> ";
