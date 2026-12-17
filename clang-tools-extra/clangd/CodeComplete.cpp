@@ -335,6 +335,278 @@ std::string removeFirstTemplateArg(llvm::StringRef Signature) {
   return ("<" + Rest.ltrim()).str();
 }
 
+namespace {
+
+// Peel pointer/reference layers for return-type comparisons.
+QualType peelPtrsAndRefs(QualType T) {
+  while (T->isPointerType() || T->isReferenceType())
+    T = T->getPointeeType();
+  return T;
+}
+
+/// Split a parameter list on top-level commas, tracking bracket depth.
+static std::vector<llvm::StringRef>
+splitTopLevel(llvm::StringRef S) {
+  std::vector<llvm::StringRef> Out;
+  unsigned Depth = 0;
+  size_t Start = 0;
+  for (size_t I = 0; I < S.size(); ++I) {
+    switch (S[I]) {
+    case '<': case '(': case '[': case '{': ++Depth; break;
+    case '>': case ')': case ']': case '}':
+      if (Depth) --Depth;
+      break;
+    case ',':
+      if (!Depth) {
+        Out.push_back(S.slice(Start, I));
+        Start = I + 1;
+      }
+      break;
+    }
+  }
+  Out.push_back(S.slice(Start, S.size()));
+  return Out;
+}
+
+static bool isIdentStart(char C) {
+  return (C >= 'a' && C <= 'z') || (C >= 'A' && C <= 'Z') || C == '_';
+}
+static bool isIdentChar(char C) { return isIdentStart(C) || (C >= '0' && C <= '9'); }
+
+/// "Genericness" of an overload's parameter list, computed purely from the
+/// recorded signature/return-type strings. Used to pick a representative
+/// overload for index-sourced candidates, which have no AST-level fitness
+/// (their decls may not be materialized in the completion AST).
+///
+/// Counts parameters whose type is a *bare* template-parameter name
+/// (`From *Src`, `const From &Src`) rather than a wrapped/specialized form
+/// (`const TWeakObjectPtr<From> &`, `const TObjectPtr<From> &`, `FField *`).
+/// The generic form accepts any argument, so it is the safest default;
+/// specific overloads remain reachable via signature help.
+///
+/// Template-parameter names are harvested from angle-bracket lists in the
+/// signature and return type — e.g. `TCopyQualifiersFromTo_T<From, To>`
+/// exposes the deduced parameters `From`/`To` that the signature's own
+/// `<typename To>` list omits.
+static int genericParamScore(llvm::StringRef Signature,
+                             llvm::StringRef ReturnType) {
+  // Harvest identifiers inside <...> spans.
+  llvm::SmallVector<llvm::StringRef, 8> TypeParams;
+  auto Harvest = [&](llvm::StringRef S) {
+    for (size_t B = S.find('<'); B != llvm::StringRef::npos;
+         B = S.find('<', B + 1)) {
+      size_t E = S.find('>', B + 1);
+      if (E == llvm::StringRef::npos)
+        break;
+      llvm::StringRef Inner = S.slice(B + 1, E);
+      size_t I = 0;
+      while (I < Inner.size()) {
+        if (!isIdentStart(Inner[I])) { ++I; continue; }
+        size_t J = I;
+        while (J < Inner.size() && isIdentChar(Inner[J])) ++J;
+        llvm::StringRef Tok = Inner.slice(I, J);
+        // Skip keywords/qualifiers that can appear in template arg lists.
+        if (Tok != "typename" && Tok != "class" && Tok != "const" &&
+            Tok != "volatile" && Tok != "struct" && Tok != "union" &&
+            Tok != "enum" && Tok != "auto")
+          TypeParams.push_back(Tok);
+        I = J;
+      }
+      B = E;
+    }
+  };
+  Harvest(Signature);
+  Harvest(ReturnType);
+  if (TypeParams.empty())
+    return 0;
+
+  // Extract the parameter list: text between the first '(' and its match.
+  size_t Open = Signature.find('(');
+  if (Open == llvm::StringRef::npos)
+    return 0;
+  int Depth = 0;
+  size_t Close = Open;
+  for (; Close < Signature.size(); ++Close) {
+    if (Signature[Close] == '(') ++Depth;
+    else if (Signature[Close] == ')' && --Depth == 0) break;
+  }
+  if (Close >= Signature.size())
+    return 0;
+  llvm::StringRef Params = Signature.slice(Open + 1, Close);
+  if (Params.trim().empty())
+    return 0;
+
+  int Score = 0;
+  for (llvm::StringRef Param : splitTopLevel(Params)) {
+    Param = Param.trim();
+    if (Param.empty())
+      continue;
+    // Drop default argument.
+    {
+      int D = 0;
+      for (size_t I = 0; I < Param.size(); ++I) {
+        char C = Param[I];
+        if (C == '<' || C == '(' || C == '[') ++D;
+        else if (C == '>' || C == ')' || C == ']') { if (D) --D; }
+        else if (C == '=' && !D) { Param = Param.slice(0, I).trim(); break; }
+      }
+    }
+    // Strip leading cv/ref qualifiers and elaborated-type keywords.
+    for (;;) {
+      if (Param.consume_front("const ") || Param.consume_front("volatile ") ||
+          Param.consume_front("typename ") || Param.consume_front("class ") ||
+          Param.consume_front("struct ") || Param.consume_front("enum "))
+        continue;
+      break;
+    }
+    // The type must *start* with a harvested template-parameter name,
+    // followed by a non-identifier boundary (space, *, &, end).
+    bool Generic = false;
+    for (llvm::StringRef TP : TypeParams) {
+      if (!Param.starts_with(TP))
+        continue;
+      char Next = Param.size() > TP.size() ? Param[TP.size()] : '\0';
+      if (Next && isIdentChar(Next))
+        continue;
+      // Whatever follows the name must be only ptr/ref decoration and the
+      // parameter name — no '<' or '(' (which would mean a wrapped type).
+      llvm::StringRef Rest = Param.drop_front(TP.size());
+      if (Rest.contains('<') || Rest.contains('('))
+        continue;
+      Generic = true;
+      break;
+    }
+    if (Generic)
+      ++Score;
+  }
+  return Score;
+}
+
+/// Number of top-level parameters in a recorded signature, for tie-breaking
+/// toward overloads that are cheaper to fill in.
+static int paramCount(llvm::StringRef Signature) {
+  size_t Open = Signature.find('(');
+  if (Open == llvm::StringRef::npos)
+    return 0;
+  int Depth = 0;
+  size_t Close = Open;
+  for (; Close < Signature.size(); ++Close) {
+    if (Signature[Close] == '(') ++Depth;
+    else if (Signature[Close] == ')' && --Depth == 0) break;
+  }
+  if (Close >= Signature.size())
+    return 0;
+  llvm::StringRef Params = Signature.slice(Open + 1, Close).trim();
+  if (Params.empty())
+    return 0;
+  return (int)splitTopLevel(Params).size();
+}
+
+/// Heuristic fitness of a Sema completion candidate for use as the
+/// representative overload inside a bundle whose snippet suffixes differ.
+/// Runs while Sema/AST are alive (inside runWithSema). Higher is better;
+/// 0 is neutral (index-only or non-function results).
+///
+/// This is *not* C++ overload resolution — there is no call or argument
+/// list at name-completion time. It only picks which overload's insertion
+/// snippet is most likely correct; signature help remains the real
+/// disambiguator.
+float overloadFitness(const CodeCompletionResult &R, ASTContext &Ctx,
+                      QualType PreferredType) {
+  // Candidates that can't be called can't produce a call snippet.
+  if (!R.FunctionCanBeCall)
+    return -100.f;
+  const NamedDecl *D = R.getDeclaration();
+  if (!D)
+    return 0.f;
+
+  const FunctionDecl *FD = nullptr;
+  unsigned UndeducedTemplateArgs = 0;
+  if (const auto *FTD = dyn_cast<FunctionTemplateDecl>(D)) {
+    FD = FTD->getTemplatedDecl();
+    const TemplateParameterList *TPL = FTD->getTemplateParameters();
+    llvm::SmallBitVector Deduced(TPL->size());
+    Sema::MarkDeducedTemplateParameters(Ctx, FTD, Deduced);
+    for (unsigned I = 0; I < TPL->size(); ++I) {
+      if (Deduced.test(I))
+        continue;
+      const NamedDecl *P = TPL->getParam(I);
+      if (P->isTemplateParameterPack())
+        continue;
+      bool HasDefault = false;
+      if (const auto *TTP = dyn_cast<TemplateTypeParmDecl>(P))
+        HasDefault = TTP->hasDefaultArgument();
+      else if (const auto *NTTP = dyn_cast<NonTypeTemplateParmDecl>(P))
+        HasDefault = NTTP->hasDefaultArgument();
+      else if (const auto *TTP = dyn_cast<TemplateTemplateParmDecl>(P))
+        HasDefault = TTP->hasDefaultArgument();
+      if (!HasDefault)
+        ++UndeducedTemplateArgs;
+    }
+  } else {
+    FD = dyn_cast<FunctionDecl>(D);
+  }
+  if (!FD)
+    return 0.f;
+
+  float Score = 0.f;
+  QualType Ret = FD->getReturnType();
+
+  // Expected return-type match — the strongest signal available at
+  // name-completion time.
+  if (!PreferredType.isNull()) {
+    if (Ret->isVoidType()) {
+      Score -= 2.f;
+    } else if (Ret->isDependentType()) {
+      // `T*`-style returns adapt to any pointer/reference expected type
+      // (e.g. `AActor* a = Cast(...)`) — mildly preferable to a concrete
+      // mismatch, but not proof of correctness.
+      if (PreferredType->isPointerType() || PreferredType->isReferenceType())
+        Score += 1.f;
+    } else {
+      QualType RP = peelPtrsAndRefs(Ret);
+      QualType EP = peelPtrsAndRefs(PreferredType);
+      if (Ctx.hasSameUnqualifiedType(RP, EP)) {
+        Score += 3.f;
+      } else {
+        // Pointer/reference returns whose pointees are in the same
+        // hierarchy are plausible (derived-to-base assignments).
+        const CXXRecordDecl *RR = RP->getAsCXXRecordDecl();
+        const CXXRecordDecl *ER = EP->getAsCXXRecordDecl();
+        if (RR && ER && (RR->isDerivedFrom(ER) || ER->isDerivedFrom(RR)))
+          Score += 1.5f;
+      }
+    }
+  }
+
+  // Ergonomics: fewer things the user must type/fill in.
+  unsigned RequiredParams = 0;
+  for (const ParmVarDecl *P : FD->parameters())
+    if (!P->hasDefaultArg())
+      ++RequiredParams;
+  Score -= 0.05f * RequiredParams;
+  Score -= 0.1f * UndeducedTemplateArgs;
+
+  // Prefer the "identity" overload shape: a parameter that is directly a
+  // deduced template parameter (`From* Src`) over wrapped/specialized
+  // forms (`const TWeakObjectPtr<From>&`, `const FField*`). The generic
+  // form is the safest default since it accepts any argument; specific
+  // overloads remain available via signature help.
+  for (const ParmVarDecl *P : FD->parameters()) {
+    if (isa<TemplateTypeParmType>(peelPtrsAndRefs(P->getType()).getTypePtr())) {
+      Score += 0.5f;
+      break;
+    }
+  }
+
+  if (R.Availability == CXAvailability_Deprecated)
+    Score -= 1.f;
+
+  return Score;
+}
+
+} // namespace
+
 // Assembles a code completion out of a bundle of >=1 completion candidates.
 // Many of the expensive strings are only computed at this point, once we know
 // the candidate bundle is going to be returned.
@@ -350,9 +622,11 @@ struct CodeCompletionBuilder {
                         llvm::StringRef FileName,
                         CodeCompletionContext::Kind ContextKind,
                         const CodeCompleteOptions &Opts,
-                        bool IsUsingDeclaration, tok::TokenKind NextTokenKind)
+                        bool IsUsingDeclaration, tok::TokenKind NextTokenKind,
+                        QualType PreferredType = QualType())
       : ASTCtx(ASTCtx), ArgumentLists(Opts.ArgumentLists),
-        IsUsingDeclaration(IsUsingDeclaration), NextTokenKind(NextTokenKind) {
+        IsUsingDeclaration(IsUsingDeclaration), NextTokenKind(NextTokenKind),
+        PreferredType(PreferredType) {
     Completion.Deprecated = true; // cleared by any non-deprecated overload.
     add(C, SemaCCS, ContextKind);
     if (C.SemaResult) {
@@ -474,6 +748,10 @@ struct CodeCompletionBuilder {
                    /*IncludeFunctionArguments=*/C.SemaResult->FunctionCanBeCall,
                    /*RequiredQualifiers=*/&Completion.RequiredQualifier);
       S.ReturnType = getReturnType(*SemaCCS);
+      // Fitness for representative-overload selection in summarizeSnippet.
+      // ASTCtx/Sema are alive here (we're inside runWithSema).
+      if (ASTCtx)
+        S.Fitness = overloadFitness(*C.SemaResult, *ASTCtx, PreferredType);
       if (C.SemaResult->Kind == CodeCompletionResult::RK_Declaration)
         if (const auto *D = C.SemaResult->getDeclaration())
           if (isa<ConceptDecl>(D))
@@ -534,6 +812,8 @@ private:
     std::string SnippetSuffix;
     std::string Signature;
     std::string ReturnType;
+    /// Heuristic overload fitness (see overloadFitness); 0 for index-only.
+    float Fitness = 0.f;
   };
 
   // If all BundledEntries have the same value for a property, return it.
@@ -575,17 +855,58 @@ private:
     auto *Snippet = onlyValue<&BundledEntry::SnippetSuffix>();
     if (!Snippet) {
       // Overloads disagree on the signature. All bundles are function calls.
-      // Prefer a snippet carrying an explicit template argument list
-      // (`Cast<${1:T}>(...)`, `GetSubsystem<${1:T}>()`): the user must type
-      // those arguments anyway, and dropping them produces a call that can
-      // never compile. Fall back to bare parens for non-template overloads,
-      // where signature help is the better disambiguator.
+      // Pick the representative overload. Fitness (computed while Sema was
+      // alive: expected return type, undeduced template args, required
+      // params) decides first; index-sourced entries all have Fitness=0, so
+      // within a fitness epsilon we fall back to string-derived signals:
+      // genericParamScore prefers the "identity" overload shape
+      // (`From* Src`) over wrapped forms (`const TWeakObjectPtr<From>&`),
+      // then fewer parameters, then an explicit template argument list.
+      // This yields e.g. `Cast<${1:T}>(From *Src)` instead of bare `($0)`.
       // FIXME(ibiryukov): sometimes add template arguments to a snippet, e.g.
       // we need to complete 'forward<$1>($0)'.
+      const BundledEntry *Best = nullptr;
+      float BestFit = 0.f;
       for (const auto &E : Bundled) {
-        if (E.SnippetSuffix.find('<') != std::string::npos) {
-          Snippet = &E.SnippetSuffix;
-          break;
+        if (!Best || E.Fitness > BestFit) {
+          Best = &E;
+          BestFit = E.Fitness;
+        }
+      }
+      if (Best) {
+        Snippet = &Best->SnippetSuffix;
+        // Tight near-tie window (fitness differences below ~0.1 are noise —
+        // a param count or undeduced-arg difference): prefer the overload
+        // whose parameters are direct template params (`From* Src`) over
+        // wrapped forms, then fewer parameters. This is what fixes
+        // index-sourced bundles, where every entry has Fitness=0.
+        const BundledEntry *BestNear = Best;
+        int BestGen = genericParamScore(Best->Signature, Best->ReturnType);
+        int BestParams = paramCount(Best->Signature);
+        for (const auto &E : Bundled) {
+          if (E.Fitness < BestFit - 0.1f || &E == Best ||
+              E.SnippetSuffix.empty())
+            continue;
+          int Gen = genericParamScore(E.Signature, E.ReturnType);
+          int Params = paramCount(E.Signature);
+          if (Gen > BestGen || (Gen == BestGen && Params < BestParams)) {
+            BestNear = &E;
+            BestGen = Gen;
+            BestParams = Params;
+          }
+        }
+        Snippet = &BestNear->SnippetSuffix;
+        // Wider epsilon (0.5 — e.g. SpawnActor's non-template vs template
+        // overloads): prefer a suffix carrying an explicit template
+        // argument list, since those arguments must be typed anyway.
+        if (Snippet->find('<') == std::string::npos) {
+          for (const auto &E : Bundled) {
+            if (E.Fitness >= BestFit - 0.5f &&
+                E.SnippetSuffix.find('<') != std::string::npos) {
+              Snippet = &E.SnippetSuffix;
+              break;
+            }
+          }
         }
       }
       if (!Snippet)
@@ -682,6 +1003,8 @@ private:
   // arguments are already present.
   bool IsUsingDeclaration;
   tok::TokenKind NextTokenKind;
+  /// Expected type of the completion context (null when unknown).
+  QualType PreferredType;
 };
 
 // Determine the symbol ID for a Sema code completion result, if possible.
@@ -2092,8 +2415,9 @@ private:
     auto &First = Bundle.front();
     if (auto FuzzyScore = fuzzyScore(First))
       Relevance.NameMatch = *FuzzyScore;
-    else
+    else {
       return;
+    }
     SymbolOrigin Origin = SymbolOrigin::Unknown;
     bool FromIndex = false;
     for (const auto &Candidate : Bundle) {
@@ -2155,7 +2479,9 @@ private:
       if (!Builder)
         Builder.emplace(Recorder ? &Recorder->CCSema->getASTContext() : nullptr,
                         Item, SemaCCS, AccessibleScopes, *Inserter, FileName,
-                        CCContextKind, Opts, IsUsingDeclaration, NextTokenKind);
+                        CCContextKind, Opts, IsUsingDeclaration, NextTokenKind,
+                        Recorder ? Recorder->CCContext.getPreferredType()
+                                 : QualType());
       else
         Builder->add(Item, SemaCCS, CCContextKind);
     }
