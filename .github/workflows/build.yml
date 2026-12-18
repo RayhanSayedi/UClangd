@@ -66,17 +66,21 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          mkdir -p dist/bin
+          mkdir -p dist/bin dist/lib
           cp build/bin/clangd build/bin/clangd-indexer dist/bin/
+          # clang resource headers — clangd resolves <exe>/../lib/clang/<ver>;
+          # without them every TU parses with a broken builtin-header env.
+          cp -r build/lib/clang dist/lib/clang
           tar -czf uclangd-${{ matrix.name }}.tar.gz -C dist .
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist/bin | Out-Null
+          New-Item -ItemType Directory -Force dist/bin, dist/lib | Out-Null
           Copy-Item build/bin/Release/clangd.exe dist/bin/
           Copy-Item build/bin/Release/clangd-indexer.exe dist/bin/
+          Copy-Item -Recurse build/lib/clang dist/lib/clang
           Compress-Archive -Path dist/* -DestinationPath uclangd-${{ matrix.name }}.zip
 
       - uses: actions/upload-artifact@v4
@@ -84,3 +88,25 @@ jobs:
           name: uclangd-${{ matrix.name }}
           path: uclangd-${{ matrix.name }}.*
           retention-days: 14
+
+  release:
+    name: Publish release
+    needs: build
+    # Rolling 'uclangd-latest' release — UConnect downloads these assets.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/uclangd'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: uclangd-*
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: uclangd-latest
+          name: UClangd latest
+          body: 'Prebuilt clangd + clangd-indexer for UE 5.9 development. Download the archive matching your platform.'
+          files: uclangd-*
+          prerelease: false
+          make_latest: true
