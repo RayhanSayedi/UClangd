@@ -93,18 +93,26 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force dist/bin, dist/lib | Out-Null
-          # Generator-dependent layout: VS multi-config → bin/Release/, Ninja → bin/.
-          $clangd = Get-ChildItem -Recurse -Filter clangd.exe build/bin -ErrorAction Stop | Select-Object -First 1
-          $indexer = Get-ChildItem -Recurse -Filter clangd-indexer.exe build/bin -ErrorAction Stop | Select-Object -First 1
+          # Generator-dependent layouts: Ninja → build/bin, VS multi-config →
+          # build/<Config>/bin (LLVM_RUNTIME_OUTPUT_INTDIR uses CMAKE_CFG_INTDIR).
+          $clangd = Get-ChildItem -Recurse -Filter clangd.exe build -ErrorAction Stop | Select-Object -First 1
+          $indexer = Get-ChildItem -Recurse -Filter clangd-indexer.exe build -ErrorAction Stop | Select-Object -First 1
+          if (!$clangd) { throw 'clangd.exe not found anywhere under build/' }
+          if (!$indexer) { throw 'clangd-indexer.exe not found anywhere under build/' }
           Write-Host "clangd: $($clangd.FullName)"
           Write-Host "indexer: $($indexer.FullName)"
           Copy-Item $clangd.FullName dist/bin/
           Copy-Item $indexer.FullName dist/bin/
-          if (Test-Path build/lib/clang) {
-            Copy-Item -Recurse build/lib/clang dist/lib/clang
-          } else {
-            throw 'build/lib/clang missing — clang resource headers required'
-          }
+          # Clang resource headers: <...>/lib/clang/<ver>/include — locate the
+          # 'clang' dir that contains a version subdir with include/.
+          $resClang = Get-ChildItem -Recurse -Directory build -Filter clang -ErrorAction SilentlyContinue |
+            Where-Object {
+              Get-ChildItem $_.FullName -Directory -ErrorAction SilentlyContinue |
+                Where-Object { Test-Path (Join-Path $_.FullName 'include') }
+            } | Select-Object -First 1
+          if (!$resClang) { throw 'clang resource header dir (lib/clang/<ver>) not found under build/' }
+          Write-Host "resource headers: $($resClang.FullName)"
+          Copy-Item -Recurse $resClang.FullName dist/lib/clang
           Compress-Archive -Path dist/bin, dist/lib -DestinationPath uclangd-${{ matrix.name }}-${{ env.UCLANGD_VER }}.zip -Force
           Get-Item uclangd-${{ matrix.name }}-${{ env.UCLANGD_VER }}.zip | ForEach-Object { "packaged: $($_.Length) bytes" }
 
