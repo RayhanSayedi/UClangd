@@ -81,10 +81,11 @@ jobs:
           $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vs) { throw 'Visual Studio C++ tools not found' }
           $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
-          $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars$arch.bat"
-          if (!(Test-Path $vcvars)) { throw "vcvars not found: $vcvars" }
+          # VS2026 (v18) dropped vcvars64.bat/vcvarsx64.bat — only vcvarsall.bat <arch> exists.
+          $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvarsall.bat"
+          if (!(Test-Path $vcvars)) { throw "vcvarsall.bat not found: $vcvars" }
           # vcvars is a .bat — run it in cmd and import the resulting env.
-          cmd /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
+          cmd /c "`"$vcvars`" $arch >nul 2>&1 && set" | ForEach-Object {
             if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process') }
           }
           cl 2>&1 | Select-Object -First 1
