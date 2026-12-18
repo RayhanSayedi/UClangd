@@ -29,9 +29,8 @@ jobs:
           # windows-11-arm dropped: MSVC 14.52 ARM64 cl.exe ICEs (C1001) on
           # clang/lib/Serialization/ASTWriterDecl.cpp — known regression,
           # runner-images#15328. Revisit when MSVC ships a fix.
-          # macos-14 retired Nov 2026; macos-latest kept losing the runner
-          # acquisition lottery — macos-15 is a separate, mature arm64 pool.
-          - { name: macos-arm64, os: macos-15 }
+          # macOS is a separate job (below) so runner-capacity queue waits
+          # can't hold the release hostage.
 
     env:
       # Compiler cache — object files persist across runs via the Actions
@@ -146,6 +145,56 @@ jobs:
           path: uclangd-${{ matrix.name }}-${{ env.UCLANGD_VER }}.*
           retention-days: 14
 
+  # macOS arm64 — own job, NOT in the build matrix, so the release job never
+  # waits on it. release-macos adds the asset to uclangd-latest afterwards
+  # if this leg happens to win a runner.
+  macos:
+    name: macos-arm64
+    runs-on: macos-latest
+    env:
+      SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_CACHE_SIZE: 10G
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            clang
+            clang-tools-extra
+            cmake
+            llvm
+            utils
+            third-party
+          sparse-checkout-cone-mode: true
+
+      - uses: mozilla-actions/sccache-action@v0.0.10
+
+      - name: Configure
+        shell: bash
+        run: |
+          cmake -G Ninja -S llvm -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_ENABLE_PROJECTS="clang;clang-tools-extra" \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+
+      - name: Build
+        run: ninja -C build clangd clangd-indexer
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist/bin dist/lib
+          cp build/bin/clangd build/bin/clangd-indexer dist/bin/
+          cp -r build/lib/clang dist/lib/clang
+          tar -czf uclangd-macos-arm64-${{ env.UCLANGD_VER }}.tar.gz -C dist .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uclangd-macos-arm64-${{ env.UCLANGD_VER }}
+          path: uclangd-macos-arm64-${{ env.UCLANGD_VER }}.*
+          retention-days: 14
+
   release:
     name: Publish release
     needs: build
@@ -167,3 +216,21 @@ jobs:
           files: uclangd-*
           prerelease: false
           make_latest: true
+
+  # Adds the macOS asset to the same rolling release, but only when the
+  # macos job actually succeeded — runs after `release` so the tag exists.
+  release-macos:
+    name: Publish macOS asset
+    needs: [release, macos]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.macos.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/uclangd' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: uclangd-macos-arm64-${{ env.UCLANGD_VER }}
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: uclangd-latest
+          files: uclangd-macos-arm64-${{ env.UCLANGD_VER }}.*
