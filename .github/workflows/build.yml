@@ -77,11 +77,21 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force dist/bin, dist/lib | Out-Null
+          Write-Host '--- build/bin/Release ---'
+          Get-ChildItem build/bin/Release -Filter *.exe -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }
+          Write-Host '--- build/lib ---'
+          Get-ChildItem build/lib -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }
           Copy-Item build/bin/Release/clangd.exe dist/bin/
           Copy-Item build/bin/Release/clangd-indexer.exe dist/bin/
-          Copy-Item -Recurse build/lib/clang dist/lib/clang
-          Compress-Archive -Path dist/* -DestinationPath uclangd-${{ matrix.name }}.zip
+          if (Test-Path build/lib/clang) {
+            Copy-Item -Recurse build/lib/clang dist/lib/clang
+          } else {
+            throw 'build/lib/clang missing — clang resource headers required'
+          }
+          Compress-Archive -Path dist/bin, dist/lib -DestinationPath uclangd-${{ matrix.name }}.zip -Force
+          Get-Item uclangd-${{ matrix.name }}.zip | ForEach-Object { "packaged: $($_.Length) bytes" }
 
       - uses: actions/upload-artifact@v4
         with:
