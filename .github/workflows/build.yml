@@ -64,19 +64,36 @@ jobs:
         if: runner.os != 'Windows'
         run: ninja -C build clangd clangd-indexer
 
+      # Ninja on Windows too — the VS generator ignores CMAKE_<LANG>_COMPILER_LAUNCHER,
+      # so sccache never engages and every build is a ~3h cold compile.
+      - name: Ensure ninja (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
+          ninja --version
+
       - name: Configure (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cmake -S llvm -B build `
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio C++ tools not found' }
+          $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
+          $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars$arch.bat"
+          if (!(Test-Path $vcvars)) { throw "vcvars not found: $vcvars" }
+          # vcvars is a .bat — run it in cmd and import the resulting env.
+          cmd /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process') }
+          }
+          cl 2>&1 | Select-Object -First 1
+          cmake -G Ninja -S llvm -B build `
             -DLLVM_ENABLE_PROJECTS="clang;clang-tools-extra" `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-
-      - name: Build (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: cmake --build build --config Release --target clangd clangd-indexer
+          # MSVC's INCLUDE/LIB env doesn't persist across Actions steps — build here too.
+          ninja -C build clangd clangd-indexer
 
       - name: Package (Linux/macOS)
         if: runner.os != 'Windows'
