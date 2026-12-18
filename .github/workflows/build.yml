@@ -11,6 +11,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Suffix baked into release asset names — bump when UCLANGD_REF moves.
+  UCLANGD_VER: ue59
+
 jobs:
   build:
     name: ${{ matrix.name }}
@@ -71,7 +75,7 @@ jobs:
           # clang resource headers — clangd resolves <exe>/../lib/clang/<ver>;
           # without them every TU parses with a broken builtin-header env.
           cp -r build/lib/clang dist/lib/clang
-          tar -czf uclangd-${{ matrix.name }}.tar.gz -C dist .
+          tar -czf uclangd-${{ matrix.name }}-${{ env.UCLANGD_VER }}.tar.gz -C dist .
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -79,24 +83,25 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force dist/bin, dist/lib | Out-Null
-          Write-Host '--- build/bin/Release ---'
-          Get-ChildItem build/bin/Release -Filter *.exe -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }
-          Write-Host '--- build/lib ---'
-          Get-ChildItem build/lib -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }
-          Copy-Item build/bin/Release/clangd.exe dist/bin/
-          Copy-Item build/bin/Release/clangd-indexer.exe dist/bin/
+          # Generator-dependent layout: VS multi-config → bin/Release/, Ninja → bin/.
+          $clangd = Get-ChildItem -Recurse -Filter clangd.exe build/bin -ErrorAction Stop | Select-Object -First 1
+          $indexer = Get-ChildItem -Recurse -Filter clangd-indexer.exe build/bin -ErrorAction Stop | Select-Object -First 1
+          Write-Host "clangd: $($clangd.FullName)"
+          Write-Host "indexer: $($indexer.FullName)"
+          Copy-Item $clangd.FullName dist/bin/
+          Copy-Item $indexer.FullName dist/bin/
           if (Test-Path build/lib/clang) {
             Copy-Item -Recurse build/lib/clang dist/lib/clang
           } else {
             throw 'build/lib/clang missing — clang resource headers required'
           }
-          Compress-Archive -Path dist/bin, dist/lib -DestinationPath uclangd-${{ matrix.name }}.zip -Force
-          Get-Item uclangd-${{ matrix.name }}.zip | ForEach-Object { "packaged: $($_.Length) bytes" }
+          Compress-Archive -Path dist/bin, dist/lib -DestinationPath uclangd-${{ matrix.name }}-${{ env.UCLANGD_VER }}.zip -Force
+          Get-Item uclangd-${{ matrix.name }}-${{ env.UCLANGD_VER }}.zip | ForEach-Object { "packaged: $($_.Length) bytes" }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: uclangd-${{ matrix.name }}
-          path: uclangd-${{ matrix.name }}.*
+          name: uclangd-${{ matrix.name }}-${{ env.UCLANGD_VER }}
+          path: uclangd-${{ matrix.name }}-${{ env.UCLANGD_VER }}.*
           retention-days: 14
 
   release:
