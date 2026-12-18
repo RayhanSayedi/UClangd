@@ -2,9 +2,9 @@ name: Build UClangd
 
 on:
   push:
-    branches: [main]
+    branches: [main, uclangd]
   pull_request:
-    branches: [main]
+    branches: [main, uclangd]
   workflow_dispatch:
 
 concurrency:
