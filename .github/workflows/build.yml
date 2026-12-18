@@ -27,6 +27,12 @@ jobs:
           - { name: windows-x86_64, os: windows-latest }
           - { name: macos-arm64, os: macos-latest }
 
+    env:
+      # Compiler cache — object files persist across runs via the Actions
+      # cache backend, so rebuilds after packaging/workflow fixes are cheap.
+      SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_CACHE_SIZE: 10G
+
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,6 +46,8 @@ jobs:
             third-party
           sparse-checkout-cone-mode: true
 
+      - uses: mozilla-actions/sccache-action@v0.0.10
+
       - name: Configure (Linux/macOS)
         if: runner.os != 'Windows'
         shell: bash
@@ -47,7 +55,8 @@ jobs:
           cmake -G Ninja -S llvm -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DLLVM_ENABLE_PROJECTS="clang;clang-tools-extra" \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
 
       - name: Build (Linux/macOS)
         if: runner.os != 'Windows'
@@ -59,7 +68,8 @@ jobs:
         run: |
           cmake -S llvm -B build `
             -DLLVM_ENABLE_PROJECTS="clang;clang-tools-extra" `
-            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
 
       - name: Build (Windows)
         if: runner.os == 'Windows'
