@@ -218,6 +218,7 @@ jobs:
           name: UClangd latest
           body: 'Prebuilt clangd + clangd-indexer for UE 5.9 development. Download the archive matching your platform.'
           files: uclangd-*
+          overwrite_files: true
           prerelease: false
           make_latest: true
 
@@ -238,3 +239,4 @@ jobs:
         with:
           tag_name: uclangd-latest
           files: uclangd-macos-arm64-${{ env.UCLANGD_VER }}.*
+          overwrite_files: true
