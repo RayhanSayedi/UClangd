@@ -238,6 +238,28 @@ jobs:
           overwrite_files: true
           prerelease: false
           make_latest: true
+      # overwrite_files only replaces same-named assets — drop binaries from
+      # older UCLANGD_VER suffixes so the release doesn't accumulate orphans.
+      - name: Prune stale assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          repo = '${{ github.repository }}'
+          ver = '${{ env.UCLANGD_VER }}'
+          headers = {'Authorization': f'Bearer {os.environ["GH_TOKEN"]}',
+                     'Accept': 'application/vnd.github+json', 'User-Agent': 'uconnect-ci'}
+          rel = json.load(urllib.request.urlopen(urllib.request.Request(
+            f'https://api.github.com/repos/{repo}/releases/tags/uclangd-latest', headers=headers)))
+          keep_suffixes = (f'-{ver}.zip', f'-{ver}.tar.gz')
+          for a in rel['assets']:
+            n = a['name']
+            if n == 'latest.json' or n.endswith(keep_suffixes) or not n.startswith('uclangd-'):
+              continue
+            urllib.request.urlopen(urllib.request.Request(a['url'], method='DELETE', headers=headers))
+            print(f'pruned stale asset: {n}')
+          PY
 
   # Adds the macOS asset to the same rolling release, but only when the
   # macos job actually succeeded — runs after `release` so the tag exists.
