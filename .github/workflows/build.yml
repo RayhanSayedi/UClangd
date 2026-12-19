@@ -14,6 +14,10 @@ concurrency:
 env:
   # Suffix baked into release asset names — bump when UCLANGD_REF moves.
   UCLANGD_VER: ue-5.9
+  # Comma-separated suffixes to KEEP on uclangd-latest during pruning.
+  # UCLANGD_VER is always kept implicitly. Add older versions here to
+  # retain them (e.g. 'ue-5.9' when shipping ue-5.10); remove to prune.
+  UCLANGD_KEEP: ''
 
 jobs:
   build:
@@ -248,14 +252,17 @@ jobs:
           import json, os, urllib.request
           repo = '${{ github.repository }}'
           ver = '${{ env.UCLANGD_VER }}'
+          keep = {ver} | {s.strip() for s in '${{ env.UCLANGD_KEEP }}'.split(',') if s.strip()}
           headers = {'Authorization': f'Bearer {os.environ["GH_TOKEN"]}',
                      'Accept': 'application/vnd.github+json', 'User-Agent': 'uconnect-ci'}
           rel = json.load(urllib.request.urlopen(urllib.request.Request(
             f'https://api.github.com/repos/{repo}/releases/tags/uclangd-latest', headers=headers)))
-          keep_suffixes = (f'-{ver}.zip', f'-{ver}.tar.gz')
           for a in rel['assets']:
             n = a['name']
-            if n == 'latest.json' or n.endswith(keep_suffixes) or not n.startswith('uclangd-'):
+            if not n.startswith('uclangd-') or n == 'latest.json':
+              continue
+            # keep asset if it ends with -<kept-suffix>.<ext> for any kept suffix
+            if any(n.endswith(f'-{s}.zip') or n.endswith(f'-{s}.tar.gz') for s in keep):
               continue
             urllib.request.urlopen(urllib.request.Request(a['url'], method='DELETE', headers=headers))
             print(f'pruned stale asset: {n}')
