@@ -13,7 +13,7 @@ concurrency:
 
 env:
   # Suffix baked into release asset names — bump when UCLANGD_REF moves.
-  UCLANGD_VER: ue59
+  UCLANGD_VER: ue-5.9
 
 jobs:
   build:
@@ -212,12 +212,29 @@ jobs:
         with:
           pattern: uclangd-*
           merge-multiple: true
+      - name: Write release manifest
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, glob, os, datetime
+          assets = sorted(os.path.basename(p) for p in glob.glob('uclangd-*'))
+          manifest = {
+            'tag': 'uclangd-latest',
+            'commit': '${{ github.sha }}',
+            'published_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            'assets': assets,
+          }
+          with open('latest.json', 'w') as f:
+              json.dump(manifest, f, indent=2)
+          PY
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: uclangd-latest
           name: UClangd latest
-          body: 'Prebuilt clangd + clangd-indexer for UE 5.9 development. Download the archive matching your platform.'
-          files: uclangd-*
+          body: 'Prebuilt clangd + clangd-indexer + clang for UE 5.9 development. Download the archive matching your platform.'
+          files: |
+            uclangd-*
+            latest.json
           overwrite_files: true
           prerelease: false
           make_latest: true
