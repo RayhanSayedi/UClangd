@@ -65,7 +65,7 @@ jobs:
 
       - name: Build (Linux/macOS)
         if: runner.os != 'Windows'
-        run: ninja -C build clangd clangd-indexer
+        run: ninja -C build clangd clangd-indexer clang
 
       # Ninja on Windows too — the VS generator ignores CMAKE_<LANG>_COMPILER_LAUNCHER,
       # so sccache never engages and every build is a ~3h cold compile.
@@ -97,14 +97,14 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           # MSVC's INCLUDE/LIB env doesn't persist across Actions steps — build here too.
-          ninja -C build clangd clangd-indexer
+          ninja -C build clangd clangd-indexer clang
 
       - name: Package (Linux/macOS)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           mkdir -p dist/bin dist/lib
-          cp build/bin/clangd build/bin/clangd-indexer dist/bin/
+          cp -L build/bin/clangd build/bin/clangd-indexer build/bin/clang dist/bin/
           # clang resource headers — clangd resolves <exe>/../lib/clang/<ver>;
           # without them every TU parses with a broken builtin-header env.
           cp -r build/lib/clang dist/lib/clang
@@ -120,12 +120,16 @@ jobs:
           # build/<Config>/bin (LLVM_RUNTIME_OUTPUT_INTDIR uses CMAKE_CFG_INTDIR).
           $clangd = Get-ChildItem -Recurse -Filter clangd.exe build -ErrorAction Stop | Select-Object -First 1
           $indexer = Get-ChildItem -Recurse -Filter clangd-indexer.exe build -ErrorAction Stop | Select-Object -First 1
+          $clangdrv = Get-ChildItem -Recurse -Filter clang.exe build -ErrorAction SilentlyContinue | Select-Object -First 1
           if (!$clangd) { throw 'clangd.exe not found anywhere under build/' }
           if (!$indexer) { throw 'clangd-indexer.exe not found anywhere under build/' }
+          if (!$clangdrv) { throw 'clang.exe not found anywhere under build/' }
           Write-Host "clangd: $($clangd.FullName)"
           Write-Host "indexer: $($indexer.FullName)"
+          Write-Host "clang: $($clangdrv.FullName)"
           Copy-Item $clangd.FullName dist/bin/
           Copy-Item $indexer.FullName dist/bin/
+          Copy-Item $clangdrv.FullName dist/bin/
           # Clang resource headers: <...>/lib/clang/<ver>/include — locate the
           # 'clang' dir that contains a version subdir with include/.
           $resClang = Get-ChildItem -Recurse -Directory build -Filter clang -ErrorAction SilentlyContinue |
@@ -179,13 +183,13 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
 
       - name: Build
-        run: ninja -C build clangd clangd-indexer
+        run: ninja -C build clangd clangd-indexer clang
 
       - name: Package
         shell: bash
         run: |
           mkdir -p dist/bin dist/lib
-          cp build/bin/clangd build/bin/clangd-indexer dist/bin/
+          cp -L build/bin/clangd build/bin/clangd-indexer build/bin/clang dist/bin/
           cp -r build/lib/clang dist/lib/clang
           tar -czf uclangd-macos-arm64-${{ env.UCLANGD_VER }}.tar.gz -C dist .
 
