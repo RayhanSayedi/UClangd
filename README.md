@@ -76,7 +76,8 @@ automates all of this, including portable cmake/ninja downloads.
 ## License
 
 Apache-2.0 with LLVM Exceptions — same as upstream LLVM (see `LICENSE.TXT`).
-UE-specific patches are original work contributed to this fork.
+UE-specific patches are original work © Rayhan Sayedi, contributed under the
+same license.
 
 ## Acknowledgments
 

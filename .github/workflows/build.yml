@@ -112,6 +112,8 @@ jobs:
           # clang resource headers — clangd resolves <exe>/../lib/clang/<ver>;
           # without them every TU parses with a broken builtin-header env.
           cp -r build/lib/clang dist/lib/clang
+          # Apache-2.0 requires the license text to ship with binaries.
+          cp LICENSE.TXT dist/
           tar -czf uclangd-${{ matrix.name }}-${{ env.UCLANGD_VER }}.tar.gz -C dist .
 
       - name: Package (Windows)
@@ -144,7 +146,9 @@ jobs:
           if (!$resClang) { throw 'clang resource header dir (lib/clang/<ver>) not found under build/' }
           Write-Host "resource headers: $($resClang.FullName)"
           Copy-Item -Recurse $resClang.FullName dist/lib/clang
-          Compress-Archive -Path dist/bin, dist/lib -DestinationPath uclangd-${{ matrix.name }}-${{ env.UCLANGD_VER }}.zip -Force
+          # Apache-2.0 requires the license text to ship with binaries.
+          Copy-Item LICENSE.TXT dist/
+          Compress-Archive -Path dist/bin, dist/lib, dist/LICENSE.TXT -DestinationPath uclangd-${{ matrix.name }}-${{ env.UCLANGD_VER }}.zip -Force
           Get-Item uclangd-${{ matrix.name }}-${{ env.UCLANGD_VER }}.zip | ForEach-Object { "packaged: $($_.Length) bytes" }
 
       - uses: actions/upload-artifact@v4
@@ -195,6 +199,7 @@ jobs:
           mkdir -p dist/bin dist/lib
           cp -L build/bin/clangd build/bin/clangd-indexer build/bin/clang dist/bin/
           cp -r build/lib/clang dist/lib/clang
+          cp LICENSE.TXT dist/
           tar -czf uclangd-macos-arm64-${{ env.UCLANGD_VER }}.tar.gz -C dist .
 
       - uses: actions/upload-artifact@v4
