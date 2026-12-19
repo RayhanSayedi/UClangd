@@ -151,22 +151,6 @@ When a new UE version ships, `UCLANGD_VER` bumps the suffix and
 `UCLANGD_KEEP` retains older assets during pruning — multi-version releases
 are supported.
 
-## Roadmap
-
-| Feature | Status |
-|---|---|
-| UClangd identity (`--version`, `uclangd/serverInfo`) | ✅ shipped |
-| UE compile-flag normalization (rsp files, PCH args, UE defines) | ✅ shipped |
-| Shared PCH consumption + auto-invalidation | ✅ shipped |
-| `.generated.h` stubs + stale-header detection | ✅ shipped |
-| Native UE specifier completion + hover | ✅ shipped |
-| UHT-parity specifier tables + semantic validation | ✅ shipped |
-| `clangd-indexer` shared engine static index | ✅ shipped |
-| Preparse-include curation (fast first-completion) | 📋 planned |
-| Response-file matchers for engine source | 📋 planned |
-| Header reload on UHT regen (no clangd restart) | 📋 planned |
-| Shared UE preamble across translation units | 📋 planned |
-
 ## License
 
 Apache-2.0 with LLVM Exceptions — same as upstream LLVM (see `LICENSE.TXT`,
@@ -175,7 +159,8 @@ work © Rayhan Sayedi, contributed under the same license.
 
 ## Acknowledgments
 
-Built on the LLVM project. Prior art that informed the design:
+Built on the LLVM project with AI-assisted development (Devin, by Cognition).
+Prior art that informed the design:
 [boocs/unreal-clangd](https://github.com/boocs/unreal-clangd) (VS Code extension —
 preparse-include curation, rsp matchers), `unreal-sense.nvim`, and the
 [clangd issue tracker](https://github.com/clangd/clangd).
