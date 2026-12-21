@@ -1322,10 +1322,21 @@ bool isArrayPropType(QualType T) {
   return CTSD && CTSD->getSpecializedTemplate()->getName() == "TArray";
 }
 
-/// Canonical-type equality for UHT IsSameType approximation.
-bool sameCanonicalType(QualType A, QualType B) {
-  return !A.isNull() && !B.isNull() &&
-         A.getCanonicalType() == B.getCanonicalType();
+/// UHT accessor checks compare the underlying *value* type: `T`, `const T`,
+/// `T&`, `const T&` and `T&&` are all accepted where the property type is `T`
+/// (e.g. OnRep_Health(const FGameplayAttributeData&) is valid UE).
+bool sameValueType(QualType A, QualType B) {
+  if (A.isNull() || B.isNull())
+    return false;
+  const Type *AT = A.getCanonicalType().getTypePtrOrNull();
+  const Type *BT = B.getCanonicalType().getTypePtrOrNull();
+  if (!AT || !BT)
+    return false;
+  QualType VA = AT->isReferenceType() ? AT->getPointeeType().getCanonicalType()
+                                    : A.getCanonicalType();
+  QualType VB = BT->isReferenceType() ? BT->getPointeeType().getCanonicalType()
+                                    : B.getCanonicalType();
+  return VA.getUnqualifiedType() == VB.getUnqualifiedType();
 }
 
 /// Non-const lvalue reference parameter (banned on replicated functions).
@@ -1380,7 +1391,7 @@ void validateNamedFunctionRef(llvm::StringRef Contents,
       Err("Blueprint Property getter function '" + FN.str() +
           "' must not have parameters.");
     if (TargetFn->getReturnType()->isVoidType() ||
-        !sameCanonicalType(TargetFn->getReturnType(), PropType))
+        !sameValueType(TargetFn->getReturnType(), PropType))
       Err("Blueprint Property getter function '" + FN.str() +
           "' must have return value of type '" + PropTypeStr + "'.");
     if (Info->BlueprintEvent)
@@ -1393,7 +1404,7 @@ void validateNamedFunctionRef(llvm::StringRef Contents,
     if (!TargetFn->getReturnType()->isVoidType())
       Err("Blueprint Property setter function '" + FN.str() +
           "' must not have a return value.");
-    if (NP != 1 || !P0 || !sameCanonicalType(P0->getType(), PropType))
+    if (NP != 1 || !P0 || !sameValueType(P0->getType(), PropType))
       Err("Blueprint Property setter function '" + FN.str() +
           "' must have exactly one parameter of type '" + PropTypeStr + "'.");
     if (Info->BlueprintEvent)
@@ -1413,7 +1424,7 @@ void validateNamedFunctionRef(llvm::StringRef Contents,
     if (NP > MaxP)
       Err("Replication notification function '" + FN.str() +
           "' has too many parameters.");
-    if (NP >= 1 && P0 && !sameCanonicalType(P0->getType(), PropType))
+    if (NP >= 1 && P0 && !sameValueType(P0->getType(), PropType))
       Err("Replication notification function '" + FN.str() +
           "' first (optional) parameter must be of type '" + PropTypeStr +
           "'.");
